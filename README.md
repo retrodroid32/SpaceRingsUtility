@@ -111,6 +111,12 @@ This release is a corrective pass over v1.0.2.
 - Closing the application requests cancellation and waits for worker completion before destroying the window, preventing `QThread: Destroyed while thread is still running` crashes.
 - PyInstaller is no longer installed every time `run_windows.bat` is used. Runtime and build dependencies are separated.
 
+## Download
+
+Get `SpaceRings.exe` from the [latest release](https://github.com/retrodroid32/SpaceRingsUtility/releases/latest). No installation or Python needed.
+
+To publish a new version, update `VERSION` in `app.py` and `RELEASE_NOTES.md`, then push a matching tag such as `v1.0.4`.
+
 ## Run from source
 
 1. Install 64-bit Python 3.11 or 3.12 on Windows.

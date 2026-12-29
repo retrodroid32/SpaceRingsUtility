@@ -3,6 +3,7 @@ name: Windows tests and build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -56,3 +57,24 @@ jobs:
         with:
           name: SpaceRings-windows-exe
           path: dist/SpaceRings.exe
+
+  release:
+    # Pushing a tag such as v1.0.3 publishes the tested EXE as a release.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: SpaceRings-windows-exe
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\"" app.py || { echo "Tag does not match VERSION in app.py"; exit 1; }
+          { cat RELEASE_NOTES.md; printf '\nSHA-256: `%s`\n' "$(sha256sum dist/SpaceRings.exe | cut -d' ' -f1)"; } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/SpaceRings.exe --verify-tag --title "Space Rings $GITHUB_REF_NAME" --notes-file notes.md
