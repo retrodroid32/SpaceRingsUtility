@@ -14,8 +14,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install dependencies
@@ -52,7 +52,7 @@ jobs:
           Start-Sleep 15
           if ($app.HasExited) { throw "EXE exited early: $($app.ExitCode)" }
           Stop-Process -Name SpaceRings -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: SpaceRings-windows-exe
           path: dist/SpaceRings.exe
