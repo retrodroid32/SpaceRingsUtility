@@ -1,0 +1,114 @@
+# Space Rings v1.0.3
+
+A Windows disk-space analyzer with an animated five-level radial rings chart, file filters, fast NTFS enumeration, and duplicate-file management.
+
+## Rebuilt package (2026-12-28)
+
+Recovered the original v1.0.3 source and retained the version number as requested.
+This refreshed package includes a reproducible regression suite and additional corrections:
+- Serializes operations until thread cleanup finishes; automatic duplicate scanning starts after disk-thread cleanup.
+- Blocks deletion during background work and applies duplicate flags on the GUI thread.
+- Rejects malformed/unsupported/non-advancing MFT batches and reports the fallback cause in the status tooltip.
+- Displays the disk engine alongside duplicate-scan completion.
+- Avoids reparse-point traversal and rechecks file metadata around hashing/deletion; rejects existing shortcut destinations.
+- Retains the angular positions of omitted chart sectors and fixes stale hover/animation state.
+- Includes regression tests and the test log. No Python bytecode is distributed.
+
+### Verification and remaining limits
+
+14 regression tests passed using Python 3.12 and actual PySide6 6.12.1 on Linux in offscreen mode. Windows MFT enumeration uses a mocked Win32 API in tests; actual Administrator permissions, NTFS volume access, Windows shell properties, Recycle Bin, shortcut creation and the PyInstaller Windows executable must be validated on Windows. This is a source/build ZIP, not a precompiled EXE. The MFT engine still resolves metadata per file; logical file sizes are not allocated-on-disk sizes and do not account for compression, sparse files or hard-link storage. Duplicate recovery numbers are estimates. Recycle operations are not atomic with external filesystem changes.
+
+To run the regression suite on Windows after installing dependencies:
+`py -m unittest discover -s tests -v`
+
+## Main features
+
+- Five-level nested rings chart with sectors proportional to file/folder size.
+- Animated reveal, hover highlighting, filtered-size tooltips, click-to-drill navigation, center-disc go-up, and Back/Forward history.
+- Drive and arbitrary-folder scanning.
+- Size-sorted top list.
+- Built-in filters for images, video, audio, documents, archives, and executables plus custom extension filters.
+- Configurable small-sector cutoff (2 degrees by default).
+- Dashed outer marker when a fifth-level folder contains deeper children.
+- NTFS MFT/USN enumeration for Windows NTFS drive roots using `FSCTL_ENUM_USN_DATA`.
+- Auto mode can fall back to native `os.scandir` enumeration when Windows denies raw-volume/MFT access.
+- Duplicate scanning with either:
+  - **Content hash:** BLAKE2b after size grouping.
+  - **Fast metadata:** file name + size + nanosecond modified time where supported.
+- Duplicate manager with multi-select Recycle Bin deletion and optional `.lnk` shortcut creation.
+- Open, Properties, Recycle Bin deletion, exclusions, persistent settings, and custom filters.
+
+## v1.0.3 audit/fix release
+
+This release is a corrective pass over v1.0.2.
+
+### MFT / disk scanning
+
+- Corrected the 64-bit Win32 API declarations for `CreateFileW`, `DeviceIoControl`, `CloseHandle`, and `GetVolumeInformationW`.
+- Corrected `INVALID_HANDLE_VALUE` handling so a failed volume open cannot be mistaken for a valid handle on 64-bit Windows.
+- MFT enumeration now reports genuine Win32 errors instead of silently treating API failures as end-of-data.
+- Added defensive handling for non-advancing MFT enumeration responses.
+- Preserve the NTFS root MFT record (record 5) even when Windows reports it with an empty filename, preventing a false “root record not found” fallback.
+- Reduced MFT peak memory use by removing the full-volume path cache and releasing FRN lookup tables before metadata resolution.
+- MFT and Native scanning remain separate from duplicate detection; an MFT-to-Native fallback does not disable the duplicate pass.
+
+> Note: MFT mode enumerates names/hierarchy through NTFS MFT/USN data, but file sizes still require per-file metadata resolution. It is not a raw `$MFT` parser like Everything and should not be described as identical in performance to Everything.
+
+### Duplicate scanning
+
+- Fixed cancellation so cancelling a duplicate scan always emits a terminal signal and allows its worker thread to exit.
+- Cancellation is checked while hashing large files, not only between files.
+- Zero-byte duplicate files are now included.
+- Hash scans detect files that change while being read and skip them instead of accepting stale results.
+- Unreadable or changed files are counted and reported in the final status.
+- Fast metadata mode no longer truncates modified time to whole seconds.
+- A completed duplicate scan with zero results is now remembered as a valid completed scan instead of being confused with “not scanned.”
+- Disk scans and duplicate scans are prevented from running concurrently against different trees.
+- Starting a new duplicate pass clears stale duplicate flags/results.
+
+### Deletion safety and state
+
+- Duplicate files are content-hashed again immediately before deletion, including candidates originally found by fast metadata mode.
+- Size and modification snapshot changes block deletion rather than deleting a stale candidate.
+- Recycle Bin handling now fails closed. If `Send2Trash` is unavailable, Space Rings refuses the delete instead of permanently calling `os.remove()` / `shutil.rmtree()`.
+- Shortcut creation checks PowerShell's return status and reports failures.
+- Normal deletion and duplicate deletion update the in-memory tree and totals immediately.
+- Deleting the folder currently being viewed returns the UI to a surviving parent and removes deleted locations from navigation history.
+- Any deletion invalidates old duplicate results so stale entries are never offered again.
+
+### UI / performance / lifecycle
+
+- Unfiltered chart size lookup is now O(1) using scanner-calculated directory totals.
+- Filtered aggregate sizes are cached across repaints instead of recursively traversing the whole disk tree on every hover/animation frame.
+- The top list shares the same aggregate-size cache.
+- Filtered tooltips show filtered size rather than the unfiltered directory total.
+- Hit testing follows the visible animated sector rather than the final hidden geometry.
+- Worker threads are explicitly cleaned up after completion.
+- Closing the application requests cancellation and waits for worker completion before destroying the window, preventing `QThread: Destroyed while thread is still running` crashes.
+- PyInstaller is no longer installed every time `run_windows.bat` is used. Runtime and build dependencies are separated.
+
+## Run from source
+
+1. Install 64-bit Python 3.11 or 3.12 on Windows.
+2. Extract the package.
+3. Double-click `run_windows.bat`.
+
+The launcher installs runtime dependencies only if they are missing.
+
+## Build a standalone EXE
+
+Double-click `build_windows.bat`.
+
+The executable is created at:
+
+`dist\SpaceRings.exe`
+
+## MFT mode notes
+
+MFT mode is available only for an **NTFS drive root**, for example `C:\`. Windows security policy can deny raw-volume access; in that case **Auto** reports the MFT failure and safely falls back to the native scanner. Explicit **MFT** mode reports the error instead of silently switching engines.
+
+For arbitrary subfolders, non-NTFS removable media, and network paths, use the native scanner.
+
+## Safety
+
+Space Rings sends deletions to the operating system Recycle Bin through `Send2Trash`. There is intentionally no permanent-delete fallback. Duplicate deletion always leaves at least one member of a group and re-verifies content before removing selected copies.

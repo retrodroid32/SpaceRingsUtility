@@ -1,0 +1,19 @@
+test_auto_mft_fallback_and_explicit_failure (test_regression.Regression.test_auto_mft_fallback_and_explicit_failure) ... ok
+test_chart_filter_geometry_and_render (test_regression.Regression.test_chart_filter_geometry_and_render) ... ok
+test_fast_metadata_and_nanosecond_precision (test_regression.Regression.test_fast_metadata_and_nanosecond_precision) ... ok
+test_hash_and_empty_files (test_regression.Regression.test_hash_and_empty_files) ... ok
+test_metadata_false_match_not_deleted (test_regression.Regression.test_metadata_false_match_not_deleted) ... ok
+test_mft_record_parser_64bit_handle_and_errors (test_regression.Regression.test_mft_record_parser_64bit_handle_and_errors) ... ok
+test_missing_file_counted (test_regression.Regression.test_missing_file_counted) ... ok
+test_native_totals_and_exclusion (test_regression.Regression.test_native_totals_and_exclusion) ... ok
+test_real_qt_threads_automatic_duplicate_scan_and_repeat (test_regression.Regression.test_real_qt_threads_automatic_duplicate_scan_and_repeat) ... ok
+test_recycle_fails_closed (test_regression.Regression.test_recycle_fails_closed) ... ok
+test_shutdown_while_scanning (test_regression.Regression.test_shutdown_while_scanning) ... ok
+test_verified_deletion_and_current_folder_navigation (test_regression.Regression.test_verified_deletion_and_current_folder_navigation) ... ok
+test_worker_cancel_and_chunk_cancel (test_regression.Regression.test_worker_cancel_and_chunk_cancel) ... ok
+test_zero_result_is_complete_and_cancel_then_restart (test_regression.Regression.test_zero_result_is_complete_and_cancel_then_restart) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.370s
+
+OK
