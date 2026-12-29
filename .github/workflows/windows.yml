@@ -77,4 +77,11 @@ jobs:
         run: |
           grep -qx "VERSION = \"${GITHUB_REF_NAME#v}\"" app.py || { echo "Tag does not match VERSION in app.py"; exit 1; }
           { cat RELEASE_NOTES.md; printf '\nSHA-256: `%s`\n' "$(sha256sum dist/SpaceRings.exe | cut -d' ' -f1)"; } > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/SpaceRings.exe --verify-tag --title "Space Rings $GITHUB_REF_NAME" --notes-file notes.md
+          title="Space Rings $GITHUB_REF_NAME"
+          # The release already exists when the tag was made on GitHub's release page.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/SpaceRings.exe --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "$title" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/SpaceRings.exe --verify-tag --title "$title" --notes-file notes.md
+          fi

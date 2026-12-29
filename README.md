@@ -115,7 +115,7 @@ This release is a corrective pass over v1.0.2.
 
 Get `SpaceRings.exe` from the [latest release](https://github.com/retrodroid32/SpaceRingsUtility/releases/latest). No installation or Python needed.
 
-To publish a new version, update `VERSION` in `app.py` and `RELEASE_NOTES.md`, then push a matching tag such as `v1.0.4`.
+To publish a new version, update `VERSION` in `app.py` and `RELEASE_NOTES.md`, then publish a release on GitHub with a matching new tag such as `v1.0.4`. The tested EXE is attached automatically a few minutes later.
 
 ## Run from source
 
