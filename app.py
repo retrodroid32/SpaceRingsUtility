@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import stat as statmod
@@ -28,7 +29,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -46,16 +47,14 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
-    QMenu,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QRadioButton,
-    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QSplitter,
-    QStyle,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -80,6 +79,59 @@ VERSION = "1.0.3"
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_SYSTEM = 0x4
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+# Reading a file with any of these set makes a cloud provider download it.
+FILE_ATTRIBUTE_ONLINE_ONLY = 0x1000 | 0x40000 | 0x400000  # OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS
+REPARSE_TAG_NAME_SURROGATE = 0x20000000
+
+
+# ------------------------------ Filesystem helpers ------------------------------
+def long_path(path: str) -> str:
+    """Return a form of *path* that Win32 file APIs accept beyond MAX_PATH."""
+    if sys.platform != "win32" or len(path) < 240 or path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC" + path[1:]
+    return "\\\\?\\" + path
+
+
+def is_link(st) -> bool:
+    """True for symlinks, junctions and mount points.
+
+    Other reparse points (OneDrive items, compressed system files) hold real
+    data at this location, so they must not be treated as links.
+    """
+    if statmod.S_ISLNK(st.st_mode):
+        return True
+    if not getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    tag = getattr(st, "st_reparse_tag", 0)
+    return not tag or bool(tag & REPARSE_TAG_NAME_SURROGATE)
+
+
+def is_online_only(st) -> bool:
+    return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_ONLINE_ONLY)
+
+
+def parse_extensions(text: str) -> List[str]:
+    """Parse user input such as ".jpg, PNG; *.tar.gz" into unique extensions."""
+    out: List[str] = []
+    for part in re.split(r"[,;\s]+", text):
+        ext = part.lower().lstrip("*").strip()
+        if ext and not ext.startswith("."):
+            ext = "." + ext
+        if ext not in ("", ".") and ext not in out:
+            out.append(ext)
+    return out
+
+
+def format_mtime(mtime: float) -> str:
+    if not mtime:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+    except (OSError, OverflowError, ValueError):
+        # Windows rejects dates before 1970, which real files can carry.
+        return "Unknown"
 
 
 # ------------------------------ Data model ------------------------------
@@ -100,16 +152,20 @@ class EntryNode:
         child.parent = self
         self.children.append(child)
 
+    def _folders(self) -> List["EntryNode"]:
+        """All folders at or below this node, each parent before its children."""
+        out = [self] if self.is_dir else []
+        for node in out:  # grows while iterating; no recursion-depth limit
+            out.extend(c for c in node.children if c.is_dir)
+        return out
+
     def sort_recursive(self) -> None:
-        self.children.sort(key=lambda n: n.size, reverse=True)
-        for child in self.children:
-            if child.is_dir:
-                child.sort_recursive()
+        for folder in self._folders():
+            folder.children.sort(key=lambda n: n.size, reverse=True)
 
     def recalc_size(self) -> int:
-        if not self.is_dir:
-            return self.size
-        self.size = sum(c.recalc_size() for c in self.children)
+        for folder in reversed(self._folders()):
+            folder.size = sum(c.size for c in folder.children)
         return self.size
 
     def all_files(self) -> Iterable["EntryNode"]:
@@ -127,6 +183,7 @@ class ScanStats:
     files: int = 0
     folders: int = 0
     inaccessible: int = 0
+    online_only: int = 0
     elapsed: float = 0.0
     engine: str = "Native"
     fallback_reason: str = ""
@@ -180,6 +237,7 @@ class MFTScanner:
     FILE_SHARE_WRITE = 0x2
     FILE_SHARE_DELETE = 0x4
     OPEN_EXISTING = 3
+    ERROR_ACCESS_DENIED = 5
     ERROR_HANDLE_EOF = 38
     ERROR_NO_MORE_FILES = 18
     INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -289,7 +347,9 @@ class MFTScanner:
         )
         handle_value = getattr(handle, "value", handle) if handle is not None else None
         if handle_value in (None, 0, -1, cls.INVALID_HANDLE_VALUE):
-            raise cls._win_error("Unable to open NTFS volume for MFT enumeration")
+            denied = ctypes.get_last_error() == cls.ERROR_ACCESS_DENIED
+            hint = " (run Space Rings as administrator to use MFT mode)" if denied else ""
+            raise cls._win_error("Unable to open NTFS volume for MFT enumeration" + hint)
 
         records: Dict[int, Tuple[int, str, int]] = {}
         try:
@@ -373,7 +433,7 @@ class ScanWorker(QObject):
         super().__init__()
         self.path = os.path.abspath(path)
         self.engine = engine
-        self.exclude_exts = {e.lower() if e.startswith(".") else "." + e.lower() for e in exclude_exts if e}
+        self.exclude_exts = tuple(parse_extensions(",".join(exclude_exts)))
         self.exclude_system = exclude_system
         self._cancel = False
         self._last_emit = 0.0
@@ -420,8 +480,8 @@ class ScanWorker(QObject):
         except Exception as exc:
             self.failed.emit(str(exc))
 
-    def _skip_file(self, path: str, name: str, attrs: int = 0) -> bool:
-        if Path(name).suffix.lower() in self.exclude_exts:
+    def _skip_file(self, name: str, attrs: int = 0) -> bool:
+        if name.lower().endswith(self.exclude_exts):
             return True
         if self.exclude_system and attrs & FILE_ATTRIBUTE_SYSTEM:
             return True
@@ -436,7 +496,7 @@ class ScanWorker(QObject):
         while stack and not self._cancel:
             node = stack.pop()
             try:
-                with os.scandir(node.path) as it:
+                with os.scandir(long_path(node.path)) as it:
                     entries = list(it)
             except (PermissionError, OSError):
                 if node is root:
@@ -453,13 +513,16 @@ class ScanWorker(QObject):
                     is_dir = ent.is_dir(follow_symlinks=False)
                     stat = ent.stat(follow_symlinks=False)
                     attrs = int(getattr(stat, "st_file_attributes", 0))
-                    if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+                    if is_link(stat):
                         continue
-                    if (self.exclude_system and attrs & FILE_ATTRIBUTE_SYSTEM) or (not is_dir and self._skip_file(ent.path, ent.name, attrs)):
+                    if (self.exclude_system and attrs & FILE_ATTRIBUTE_SYSTEM) or (not is_dir and self._skip_file(ent.name, attrs)):
+                        continue
+                    if not is_dir and is_online_only(stat):
+                        stats.online_only += 1
                         continue
                     child = EntryNode(
                         ent.name,
-                        ent.path,
+                        os.path.join(node.path, ent.name),
                         is_dir,
                         0 if is_dir else int(stat.st_size),
                         stat.st_mtime,
@@ -494,6 +557,10 @@ class ScanWorker(QObject):
             candidates = [frn for frn, (p, _, a) in records.items() if (a & FILE_ATTRIBUTE_DIRECTORY) and p == frn]
             root_frn = candidates[0] if candidates else None
         if root_frn is None:
+            # Windows may omit the root's own record. Its reference is still
+            # known, because every top-level item names it as the parent.
+            root_frn = next((p for p, _, _ in records.values() if (p & 0xFFFFFFFFFFFF) == 5), None)
+        if root_frn is None:
             raise RuntimeError("Could not identify the NTFS root directory record.")
 
         drive_root = os.path.splitdrive(self.path)[0] + "\\"
@@ -504,20 +571,23 @@ class ScanWorker(QObject):
         # path for every MFT record. This removes the old path_cache copy of the
         # entire volume tree and lowers peak memory use substantially.
         created = 0
+        reparse_dirs = set()
         for frn, (parent, name, attrs) in records.items():
             if self._cancel:
                 return root, stats
             if frn == root_frn:
                 continue
             is_dir = bool(attrs & FILE_ATTRIBUTE_DIRECTORY)
-            if attrs & FILE_ATTRIBUTE_REPARSE_POINT or (self.exclude_system and attrs & FILE_ATTRIBUTE_SYSTEM):
+            if self.exclude_system and attrs & FILE_ATTRIBUTE_SYSTEM:
                 continue
             if not name or name in (".", "..") or "/" in name or "\\" in name or ":" in name:
                 stats.inaccessible += 1
                 continue
-            if not is_dir and self._skip_file("", name, attrs):
+            if not is_dir and self._skip_file(name, attrs):
                 continue
             nodes[frn] = EntryNode(name, "", is_dir)
+            if is_dir and attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+                reparse_dirs.add(id(nodes[frn]))
             created += 1
             if created % 2000 == 0:
                 self._emit(created, f"Building directory tree from MFT… {created:,} items")
@@ -548,14 +618,28 @@ class ScanWorker(QObject):
                     break
                 child.path = os.path.join(parent.path, child.name)
                 if child.is_dir:
+                    if id(child) in reparse_dirs:
+                        # The MFT flag alone cannot tell a junction from a
+                        # real OneDrive folder, so ask the filesystem.
+                        try:
+                            if is_link(os.stat(long_path(child.path), follow_symlinks=False)):
+                                continue
+                        except OSError:
+                            stats.inaccessible += 1
+                            continue
                     stats.folders += 1
                     kept_children.append(child)
                     stack.append(child)
                 else:
                     try:
-                        st = os.stat(child.path, follow_symlinks=False)
-                        if not statmod.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                        st = os.stat(long_path(child.path), follow_symlinks=False)
+                        if is_link(st):
+                            continue
+                        if not statmod.S_ISREG(st.st_mode):
                             stats.inaccessible += 1
+                            continue
+                        if is_online_only(st):
+                            stats.online_only += 1
                             continue
                         child.size = int(st.st_size)
                         child.mtime = st.st_mtime
@@ -588,12 +672,19 @@ def content_digest(path: str, cancel_cb=None) -> str:
     """Return a BLAKE2b digest, checking cancellation between read chunks."""
     def identity(st):
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    def version(st):
+        return (st.st_size, st.st_mtime_ns)
+    path = long_path(path)
     before = os.stat(path, follow_symlinks=False)
-    if not statmod.S_ISREG(before.st_mode) or getattr(before, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
-        raise OSError("Not a regular file or is a reparse point")
+    if not statmod.S_ISREG(before.st_mode) or is_link(before):
+        raise OSError("Not a regular file or is a link")
+    if is_online_only(before):
+        raise OSError("File is stored online only; reading it would download it")
     h = hashlib.blake2b(digest_size=16)
     with open(path, "rb") as fh:
-        if identity(os.fstat(fh.fileno())) != identity(before):
+        # os.stat and os.fstat may report device/file IDs differently on
+        # Windows, so IDs are only compared between two os.stat results.
+        if version(os.fstat(fh.fileno())) != version(before):
             raise OSError("File changed before hashing")
         while True:
             if cancel_cb and cancel_cb():
@@ -602,7 +693,7 @@ def content_digest(path: str, cancel_cb=None) -> str:
             if not chunk:
                 break
             h.update(chunk)
-        if identity(os.fstat(fh.fileno())) != identity(before):
+        if version(os.fstat(fh.fileno())) != version(before):
             raise OSError("File changed during hashing")
     if identity(os.stat(path, follow_symlinks=False)) != identity(before):
         raise OSError("File replaced during hashing")
@@ -628,8 +719,23 @@ class DuplicateWorker(QObject):
     def _mtime_ns(node: EntryNode) -> int:
         return node.mtime_ns or int(node.mtime * 1_000_000_000)
 
+    @staticmethod
+    def _is_repeat_link(st, seen: set) -> bool:
+        """True if another hard link to the same data was already seen.
+
+        Extra hard links use no extra space, so they are not duplicates.
+        """
+        if st.st_nlink < 2 or not st.st_ino:
+            return False
+        key = (st.st_dev, st.st_ino)
+        if key in seen:
+            return True
+        seen.add(key)
+        return False
+
     def run(self):
         try:
+            seen_links: set = set()
             files = []
             for f in self.root.all_files():
                 if self._cancel:
@@ -657,12 +763,14 @@ class DuplicateWorker(QObject):
                             self.cancelled.emit()
                             return
                         try:
-                            before = os.stat(f.path, follow_symlinks=False)
+                            before = os.stat(long_path(f.path), follow_symlinks=False)
                             if int(before.st_size) != f.size:
                                 skipped += 1
                                 continue
+                            if self._is_repeat_link(before, seen_links):
+                                continue
                             digest = content_digest(f.path, lambda: self._cancel)
-                            after = os.stat(f.path, follow_symlinks=False)
+                            after = os.stat(long_path(f.path), follow_symlinks=False)
                             before_ns = int(getattr(before, "st_mtime_ns", int(before.st_mtime * 1_000_000_000)))
                             after_ns = int(getattr(after, "st_mtime_ns", int(after.st_mtime * 1_000_000_000)))
                             if int(after.st_size) != int(before.st_size) or after_ns != before_ns:
@@ -692,11 +800,13 @@ class DuplicateWorker(QObject):
                         self.cancelled.emit()
                         return
                     try:
-                        st = os.stat(f.path, follow_symlinks=False)
+                        st = os.stat(long_path(f.path), follow_symlinks=False)
                         current_size = int(st.st_size)
                         current_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
                         if current_size != f.size:
                             skipped += 1
+                            continue
+                        if self._is_repeat_link(st, seen_links):
                             continue
                         f.mtime = st.st_mtime
                         f.mtime_ns = current_ns
@@ -795,7 +905,7 @@ class RingChart(QWidget):
         self.update()
 
     def set_filter(self, extensions: Tuple[str, ...], duplicates_only=False):
-        normalized = tuple(e.lower() for e in extensions)
+        normalized = tuple(parse_extensions(",".join(extensions)))
         changed = normalized != self.filter_exts or bool(duplicates_only) != self.duplicates_only
         self.filter_exts = normalized
         self.duplicates_only = bool(duplicates_only)
@@ -808,21 +918,26 @@ class RingChart(QWidget):
         # totals are already available and should never be recomputed in paint.
         if not self.filter_exts and not self.duplicates_only:
             return node.size
-        key = id(node)
-        cached = self._size_cache.get(key)
-        if cached is not None:
-            return cached
-        if not node.is_dir:
-            ok = True
-            if self.duplicates_only and not node.is_duplicate:
-                ok = False
-            if self.filter_exts and Path(node.name).suffix.lower() not in self.filter_exts:
-                ok = False
-            val = node.size if ok else 0
-        else:
-            val = sum(self._effective_size(c) for c in node.children)
-        self._size_cache[key] = val
-        return val
+        cache = self._size_cache
+        stack = [node]
+        while stack:
+            n = stack[-1]
+            if id(n) in cache:
+                stack.pop()
+            elif not n.is_dir:
+                ok = (n.is_duplicate or not self.duplicates_only) and (
+                    not self.filter_exts or n.name.lower().endswith(self.filter_exts)
+                )
+                cache[id(n)] = n.size if ok else 0
+                stack.pop()
+            else:
+                pending = [c for c in n.children if id(c) not in cache]
+                if pending:
+                    stack.extend(pending)
+                else:
+                    cache[id(n)] = sum(cache[id(c)] for c in n.children)
+                    stack.pop()
+        return cache[id(node)]
 
     def effective_size(self, node: EntryNode) -> int:
         return self._effective_size(node)
@@ -915,11 +1030,7 @@ class RingChart(QWidget):
             sweep = sec.sweep * self.animation_fraction
             if abs(sweep) < 0.05:
                 continue
-            inner = center_r + 8 + (sec.depth - 1) * ring_w
-            outer = inner + ring_w - 2
-            path = self._sector_path(center, inner, outer, sec.start, sweep)
-            # Keep hit testing synchronized with the visible animated geometry.
-            sec.path = path
+            outer = center_r + 6 + sec.depth * ring_w
             color = self._color_for(sec)
             if self.hovered and self.hovered.node is sec.node:
                 color = color.lighter(125)
@@ -927,7 +1038,7 @@ class RingChart(QWidget):
                 color = color.lighter(140)
             p.setBrush(color)
             p.setPen(QPen(QColor(6, 19, 36, 180), 1.2))
-            p.drawPath(path)
+            p.drawPath(sec.path)
             if sec.truncated and self.animation_fraction > 0.92:
                 arc_r = outer - 5
                 rect = QRectF(center.x() - arc_r, center.y() - arc_r, arc_r * 2, arc_r * 2)
@@ -993,6 +1104,12 @@ class RingChart(QWidget):
         else:
             self.setToolTip("")
 
+    def leaveEvent(self, event):
+        if self.hovered:
+            self.hovered = None
+            self.update()
+        super().leaveEvent(event)
+
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
             return
@@ -1014,6 +1131,8 @@ class RingChart(QWidget):
 
 # ------------------------------ Dialogs ------------------------------
 class FilterConfigDialog(QDialog):
+    RESERVED = {f.name.casefold() for f in DEFAULT_FILTERS} | {"duplicate files", "add filter…", "configure filters…"}
+
     def __init__(self, custom: Dict[str, List[str]], parent=None):
         super().__init__(parent)
         self.setWindowTitle("Configure Filters")
@@ -1056,15 +1175,13 @@ class FilterConfigDialog(QDialog):
         if d.exec() != QDialog.Accepted:
             return None
         n = name.text().strip()
-        parsed = []
-        for part in exts.text().split(","):
-            e = part.strip().lower()
-            if e and not e.startswith("."):
-                e = "." + e
-            if e:
-                parsed.append(e)
+        parsed = parse_extensions(exts.text())
         if not n or not parsed:
             QMessageBox.warning(self, "Filter", "Enter a name and at least one extension.")
+            return None
+        taken = self.RESERVED | {k.casefold() for k in self.custom if k != old_name}
+        if n.casefold() in taken:
+            QMessageBox.warning(self, "Filter", f"A filter named “{n}” already exists. Choose another name.")
             return None
         return n, parsed
 
@@ -1184,11 +1301,10 @@ class DuplicateDialog(QDialog):
         self.populate()
 
     def populate(self):
-        self.table.setRowCount(0)
+        self.table.setRowCount(sum(len(g) for g in self.groups))
+        r = 0
         for gi, group in enumerate(self.groups, 1):
             for node in group:
-                r = self.table.rowCount()
-                self.table.insertRow(r)
                 chk = QTableWidgetItem()
                 chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
                 chk.setCheckState(Qt.Unchecked)
@@ -1196,12 +1312,9 @@ class DuplicateDialog(QDialog):
                 self.table.setItem(r, 0, chk)
                 self.table.setItem(r, 1, QTableWidgetItem(str(gi)))
                 self.table.setItem(r, 2, QTableWidgetItem(human_size(node.size)))
-                self.table.setItem(
-                    r,
-                    3,
-                    QTableWidgetItem(time.strftime("%Y-%m-%d %H:%M", time.localtime(node.mtime)) if node.mtime else ""),
-                )
+                self.table.setItem(r, 3, QTableWidgetItem(format_mtime(node.mtime)))
                 self.table.setItem(r, 4, QTableWidgetItem(node.path))
+                r += 1
 
     def select_extras(self):
         seen = set()
@@ -1219,15 +1332,19 @@ class DuplicateDialog(QDialog):
             return
         if os.path.lexists(shortcut_path):
             raise FileExistsError("Shortcut destination already exists")
-        esc_s = shortcut_path.replace("'", "''")
-        esc_t = target.replace("'", "''")
+        # Paths travel in environment variables, never in the script text: file
+        # names may contain quote characters that PowerShell would act on.
         cmd = (
             "$ErrorActionPreference='Stop';$w=New-Object -ComObject WScript.Shell;"
-            f"$s=$w.CreateShortcut('{esc_s}');"
-            f"$s.TargetPath='{esc_t}';$s.Save()"
+            "$s=$w.CreateShortcut($env:SPACERINGS_LINK);"
+            "$s.TargetPath=$env:SPACERINGS_TARGET;$s.Save()"
+        )
+        powershell = os.path.join(
+            os.environ.get("SystemRoot", "C:\\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
         )
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", cmd],
+            env={**os.environ, "SPACERINGS_LINK": shortcut_path, "SPACERINGS_TARGET": target},
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             capture_output=True,
             text=True,
@@ -1239,90 +1356,171 @@ class DuplicateDialog(QDialog):
 
     @staticmethod
     def _verify_snapshot(node: EntryNode):
-        st = os.stat(node.path, follow_symlinks=False)
+        st = os.stat(long_path(node.path), follow_symlinks=False)
         current_size = int(st.st_size)
         current_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
         expected_ns = node.mtime_ns or int(node.mtime * 1_000_000_000)
         if current_size != node.size or (expected_ns and current_ns != expected_ns):
-            raise RuntimeError("file changed since the duplicate scan")
+            raise RuntimeError("file changed since it was scanned; rescan before deleting")
 
     def delete_selected(self):
         rows_by_group = defaultdict(list)
+        keep_rows: Dict[str, int] = {}
         for r in range(self.table.rowCount()):
+            group_id = self.table.item(r, 1).text()
             if self.table.item(r, 0).checkState() == Qt.Checked:
-                rows_by_group[self.table.item(r, 1).text()].append(r)
+                rows_by_group[group_id].append(r)
+            else:
+                keep_rows.setdefault(group_id, r)
         if not rows_by_group:
+            QMessageBox.information(self, "Duplicate Files", "Tick the files you want to delete first.")
             return
 
-        for group_id, rows in rows_by_group.items():
-            all_rows = [r for r in range(self.table.rowCount()) if self.table.item(r, 1).text() == group_id]
-            if len(rows) >= len(all_rows):
+        for group_id in rows_by_group:
+            if group_id not in keep_rows:
                 QMessageBox.warning(self, "Duplicate Files", f"Group {group_id}: keep at least one file.")
                 return
 
+        def node_at(row: int) -> EntryNode:
+            return self.table.item(row, 0).data(Qt.UserRole)
+
+        total = sum(len(rows) for rows in rows_by_group.values())
+        question = (
+            f"Content will be verified again, then {total:,} selected duplicate file(s) "
+            "will be moved to the Recycle Bin. Continue?"
+        )
+        protected = sum(is_system_location(node_at(r).path) for rows in rows_by_group.values() for r in rows)
+        if protected:
+            question = (
+                f"WARNING: {protected:,} selected file(s) are inside Windows or Program Files. "
+                "Programs often need their own copy, and removing them can break Windows or installed software.\n\n"
+            ) + question
         if QMessageBox.question(
             self,
             "Delete duplicates",
-            "Content will be verified again, then the selected duplicate files will be moved to the Recycle Bin. Continue?",
+            question,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No if protected else QMessageBox.Yes,
         ) != QMessageBox.Yes:
             return
 
+        progress = QProgressDialog("Verifying duplicates…", "Cancel", 0, total, self)
+        progress.setWindowTitle("Delete duplicates")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(400)
+        progress.setValue(0)
+
+        def cancelled() -> bool:
+            # Called between read chunks, which keeps the window responsive.
+            QApplication.processEvents()
+            return progress.wasCanceled()
+
         failed = []
         warnings = []
-        for group_id, rows in rows_by_group.items():
-            all_rows = [r for r in range(self.table.rowCount()) if self.table.item(r, 1).text() == group_id]
-            keep_row = next(r for r in all_rows if r not in rows)
-            keep_node = self.table.item(keep_row, 0).data(Qt.UserRole)
-            try:
-                self._verify_snapshot(keep_node)
-                keep_digest = content_digest(keep_node.path)
-            except Exception as exc:
-                for r in rows:
-                    node = self.table.item(r, 0).data(Qt.UserRole)
-                    failed.append(f"{node.path}: retained copy could not be verified ({exc})")
-                continue
-
-            for r in rows:
-                node = self.table.item(r, 0).data(Qt.UserRole)
-                old_path = node.path
+        done = 0
+        was_cancelled = False
+        try:
+            for group_id, rows in rows_by_group.items():
+                keep_node = node_at(keep_rows[group_id])
                 try:
-                    self._verify_snapshot(node)
-                    if content_digest(old_path) != keep_digest:
-                        raise RuntimeError("content no longer matches the retained copy")
-                    self._verify_snapshot(node)
                     self._verify_snapshot(keep_node)
-                    recycle_path(old_path)
-                    self.deleted_nodes.append(node)
-                    if self.leave_shortcut.isChecked():
-                        try:
-                            self._create_shortcut(old_path + ".lnk", keep_node.path)
-                        except Exception as exc:
-                            warnings.append(f"{old_path}.lnk: {exc}")
+                    keep_digest = content_digest(keep_node.path, cancelled)
+                except DuplicateCancelled:
+                    raise
                 except Exception as exc:
-                    failed.append(f"{old_path}: {exc}")
+                    for r in rows:
+                        failed.append(f"{node_at(r).path}: retained copy could not be verified ({exc})")
+                    done += len(rows)
+                    progress.setValue(done)
+                    continue
+
+                for r in rows:
+                    node = node_at(r)
+                    old_path = node.path
+                    progress.setLabelText(f"Verifying {elide_middle(old_path, 70)}")
+                    try:
+                        self._verify_snapshot(node)
+                        if content_digest(old_path, cancelled) != keep_digest:
+                            raise RuntimeError("content no longer matches the retained copy")
+                        if cancelled():
+                            raise DuplicateCancelled()
+                        self._verify_snapshot(node)
+                        self._verify_snapshot(keep_node)
+                        recycle_path(old_path)
+                        self.deleted_nodes.append(node)
+                        if self.leave_shortcut.isChecked():
+                            try:
+                                self._create_shortcut(old_path + ".lnk", keep_node.path)
+                            except Exception as exc:
+                                warnings.append(f"{old_path}.lnk: {exc}")
+                    except DuplicateCancelled:
+                        raise
+                    except Exception as exc:
+                        failed.append(f"{old_path}: {exc}")
+                    done += 1
+                    progress.setValue(done)
+        except DuplicateCancelled:
+            was_cancelled = True
+        finally:
+            progress.close()
+            progress.deleteLater()
 
         message_parts = []
         if self.deleted_nodes:
             message_parts.append(f"Moved {len(self.deleted_nodes):,} verified duplicate file(s) to the Recycle Bin.")
+        if was_cancelled:
+            message_parts.append("Cancelled. The remaining files were not touched.")
         if failed:
-            message_parts.append("Not deleted:\n" + "\n".join(failed[:12]))
+            more = f"\n…and {len(failed) - 12:,} more" if len(failed) > 12 else ""
+            message_parts.append("Not deleted:\n" + "\n".join(failed[:12]) + more)
         if warnings:
             message_parts.append("Shortcut warnings:\n" + "\n".join(warnings[:8]))
         if failed or warnings:
             QMessageBox.warning(self, "Delete duplicates", "\n\n".join(message_parts))
-        elif self.deleted_nodes:
-            QMessageBox.information(self, "Delete duplicates", message_parts[0])
+        elif message_parts:
+            QMessageBox.information(self, "Delete duplicates", "\n\n".join(message_parts))
         self.accept()
 
 
 # ------------------------------ Helpers ------------------------------
-def recycle_path(path: str):
+def is_system_location(path: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    target = os.path.normcase(path)
+    for var in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        base = os.environ.get(var)
+        if base and target.startswith(os.path.normcase(base).rstrip("\\") + "\\"):
+            return True
+    return False
+
+
+def recycle_problem(path: Optional[str] = None) -> str:
+    """Explain why a file cannot be recycled safely, or return ""."""
     if send2trash is None:
-        raise RuntimeError(
-            "Recycle Bin support is unavailable because Send2Trash could not be loaded. "
-            "No file was deleted."
-        )
+        return "Recycle Bin support is unavailable because Send2Trash could not be loaded."
+    if sys.platform == "win32":
+        # Without pywin32, Send2Trash uses an older Windows API that can
+        # silently delete permanently when an item cannot be recycled.
+        if not send2trash.__module__.endswith(".modern"):
+            return "Recycle Bin support needs the pywin32 package (pip install pywin32)."
+        if path is not None:
+            get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+            get_drive_type.argtypes = [wintypes.LPCWSTR]
+            get_drive_type.restype = wintypes.UINT
+            if get_drive_type(os.path.splitdrive(os.path.abspath(path))[0] + "\\") != 3:  # DRIVE_FIXED
+                return "This drive has no Recycle Bin (network or removable), so deletion would be permanent."
+    return ""
+
+
+def recycle_path(path: str):
+    problem = recycle_problem(path)
+    if problem:
+        raise RuntimeError(problem + " Nothing was deleted.")
     send2trash(path)
+    if os.path.lexists(long_path(path)):
+        raise RuntimeError("Windows did not move the item to the Recycle Bin.")
 
 
 def open_path(path: str):
@@ -1361,8 +1559,12 @@ def show_properties(path: str):
 def enumerate_sources():
     out = []
     if sys.platform == "win32":
-        if psutil:
-            for p in psutil.disk_partitions(all=False):
+        try:
+            partitions = psutil.disk_partitions(all=False) if psutil else []
+        except OSError:
+            partitions = []
+        if partitions:
+            for p in partitions:
                 if p.device and p.device not in [x[0] for x in out]:
                     out.append((p.device, p.mountpoint, p.fstype))
         else:
@@ -1399,6 +1601,7 @@ class MainWindow(QMainWindow):
         self.history: List[EntryNode] = []
         self.history_index = -1
         self.custom_filters = self._load_custom_filters()
+        self._active_filter = "All Files"
 
         self.setWindowTitle(f"{APP_NAME} {VERSION}")
         self.resize(1320, 820)
@@ -1603,7 +1806,11 @@ class MainWindow(QMainWindow):
             QHeaderView::section { background:#0d2a42; color:#68c9e7; border:none; padding:6px; }
             QProgressBar { border:1px solid #1c5c79; background:#071522; text-align:center; color:#dcecf4; height:14px; }
             QProgressBar::chunk { background:#23a8cf; }
+            QLabel, QRadioButton, QCheckBox { background:transparent; }
             QRadioButton, QCheckBox { color:#cce0ea; spacing:7px; }
+            QRadioButton::indicator, QCheckBox::indicator, QTableWidget::indicator { width:12px; height:12px; border:1px solid #2db4df; background:#071522; }
+            QRadioButton::indicator { border-radius:7px; }
+            QRadioButton::indicator:checked, QCheckBox::indicator:checked, QTableWidget::indicator:checked { background:#2db4df; }
             QSplitter::handle { background:#14354b; width:1px; }
         """)
 
@@ -1701,6 +1908,7 @@ class MainWindow(QMainWindow):
                 self.filter_combo.blockSignals(True)
                 self.filter_combo.setCurrentIndex(0)
                 self.filter_combo.blockSignals(False)
+                self._active_filter = self.filter_combo.currentText()
                 self.chart.set_filter((), False)
         self.dup_btn.setText("Duplicates: not scanned")
 
@@ -1727,6 +1935,7 @@ class MainWindow(QMainWindow):
         self.status_label.setToolTip(stats.fallback_reason)
         self.status_label.setText(
             f"Scan complete • {stats.files:,} files • {stats.folders:,} folders • {human_size(root.size)} • {stats.elapsed:.1f}s • {stats.engine} • {stats.inaccessible:,} skipped/inaccessible"
+            + (f" • {stats.online_only:,} online-only not counted" if stats.online_only else "")
         )
         self._update_nav_buttons()
         self._auto_dup_pending = self.settings.value("duplicates/auto_scan", False, bool)
@@ -1844,7 +2053,8 @@ class MainWindow(QMainWindow):
         raw = self.settings.value("filters/custom", "{}")
         try:
             data = json.loads(raw)
-            return {str(k): list(v) for k, v in data.items()}
+            filters = {str(k): parse_extensions(",".join(map(str, v))) for k, v in data.items()}
+            return {k: v for k, v in filters.items() if v}
         except Exception:
             return {}
 
@@ -1852,7 +2062,6 @@ class MainWindow(QMainWindow):
         self.settings.setValue("filters/custom", json.dumps(self.custom_filters))
 
     def populate_filter_combo(self):
-        current = self.filter_combo.currentText() if self.filter_combo.count() else "All Files"
         self.filter_combo.blockSignals(True)
         self.filter_combo.clear()
         for f in DEFAULT_FILTERS:
@@ -1863,7 +2072,9 @@ class MainWindow(QMainWindow):
         self.filter_combo.insertSeparator(self.filter_combo.count())
         self.filter_combo.addItem("Add filter…", ("add", ()))
         self.filter_combo.addItem("Configure filters…", ("config", ()))
-        ix = self.filter_combo.findText(current)
+        # Restore the applied filter, not the current entry: that can be the
+        # "Add filter…" command itself, which would reopen the dialog forever.
+        ix = self.filter_combo.findText(self._active_filter)
         self.filter_combo.setCurrentIndex(ix if ix >= 0 else 0)
         self.filter_combo.blockSignals(False)
 
@@ -1890,11 +2101,14 @@ class MainWindow(QMainWindow):
             self.apply_filter()
             return
         if kind == "duplicates" and self.root and not self.duplicates_scanned:
-            if QMessageBox.question(self, "Duplicate filter", "Duplicates have not been scanned yet. Scan now?") == QMessageBox.Yes:
-                self.find_duplicates()
-            else:
-                self.filter_combo.setCurrentIndex(0)
+            # A running or newly started scan applies this filter when it ends.
+            if self.dup_thread is None:
+                if QMessageBox.question(self, "Duplicate filter", "Duplicates have not been scanned yet. Scan now?") == QMessageBox.Yes:
+                    self.find_duplicates()
+                if self.dup_thread is None:
+                    self.filter_combo.setCurrentIndex(max(0, self.filter_combo.findText(self._active_filter)))
             return
+        self._active_filter = self.filter_combo.currentText()
         self.chart.set_filter(tuple(exts), kind == "duplicates")
         self.populate_top_list()
 
@@ -1953,11 +2167,13 @@ class MainWindow(QMainWindow):
             if self._is_within(new_current, node):
                 new_current = node.parent or self.root
 
+        parents = {id(n.parent): n.parent for n in nodes if n.parent}
+        for parent in parents.values():
+            parent.children = [c for c in parent.children if id(c) not in deleted_set]
         for node in nodes:
             parent = node.parent
             if not parent:
                 continue
-            parent.children = [c for c in parent.children if c is not node]
             delta = node.size
             cur = parent
             while cur:
@@ -1965,11 +2181,21 @@ class MainWindow(QMainWindow):
                 cur = cur.parent
 
         # Remove deleted directories and descendants from navigation history.
+        # The position moves with them, so Back and Forward stay correct.
+        def is_deleted(node: Optional[EntryNode]) -> bool:
+            while node:
+                if id(node) in deleted_set:
+                    return True
+                node = node.parent
+            return False
+
         kept_history = []
-        for hist in self.history:
-            if any(self._is_within(hist, deleted) for deleted in nodes):
-                continue
-            kept_history.append(hist)
+        position = -1
+        for i, hist in enumerate(self.history):
+            if not is_deleted(hist) and not (kept_history and kept_history[-1] is hist):
+                kept_history.append(hist)
+            if i <= self.history_index:
+                position = len(kept_history) - 1
         self.history = kept_history
 
         self._clear_duplicate_state(reset_filter=True)
@@ -1982,16 +2208,14 @@ class MainWindow(QMainWindow):
             self.chart.set_root(new_current, animate=False)
             self.path_label.setText(new_current.path)
             self.capacity_label.setText(f"{human_size(new_current.size)} in folder")
-            if not any(h is new_current for h in self.history):
-                self.history.append(new_current)
-            self.history_index = next(i for i, h in enumerate(self.history) if h is new_current)
+            if position < 0 or self.history[position] is not new_current:
+                position += 1
+                self.history.insert(position, new_current)
+            self.history_index = position
         else:
             self.history_index = -1
 
-        if self.selected and any(self._is_within(self.selected, deleted) for deleted in nodes):
-            self.set_selected(None)
-        else:
-            self.set_selected(None)
+        self.set_selected(None)
         self.populate_top_list()
         self._update_nav_buttons()
         self.chart.update()
@@ -2001,15 +2225,20 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Delete", "Wait for background scanning to finish.")
             return
         node = self.selected
-        if not node or node is self.root:
+        if not node:
+            return
+        if node is self.root:
+            QMessageBox.information(self, "Delete", "The scanned drive or folder itself cannot be deleted here.")
             return
         msg = f"Move this {'folder' if node.is_dir else 'file'} to the Recycle Bin?\n\n{node.path}\n\n{human_size(node.size)}"
-        if QMessageBox.question(self, "Delete", msg) != QMessageBox.Yes:
+        if is_system_location(node.path):
+            msg = "WARNING: this item is inside Windows or Program Files. Removing it can break Windows or installed software.\n\n" + msg
+        if QMessageBox.question(self, "Delete", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         try:
-            st = os.stat(node.path, follow_symlinks=False)
-            if statmod.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
-                raise RuntimeError("Selection is now a link/reparse point; rescan before deleting.")
+            st = os.stat(long_path(node.path), follow_symlinks=False)
+            if is_link(st):
+                raise RuntimeError("Selection is now a link; rescan before deleting.")
             if statmod.S_ISDIR(st.st_mode) != node.is_dir:
                 raise RuntimeError("Selection changed type; rescan before deleting.")
             if not node.is_dir:
@@ -2105,11 +2334,14 @@ class MainWindow(QMainWindow):
         )
         self.chart.invalidate_size_cache()
         exts, dup_only = self._current_filter_spec()
+        self._active_filter = self.filter_combo.currentText()
         self.chart.set_filter(exts, dup_only)
         self.populate_top_list()
         self.chart.update()
+
     def duplicates_failed(self, message):
         self._clear_duplicate_state(reset_filter=True)
+        self.populate_top_list()
         self.progress.hide()
         self.cancel_btn.hide()
         self.dup_btn.setText("Duplicates: scan failed")
@@ -2119,11 +2351,11 @@ class MainWindow(QMainWindow):
 
     def duplicates_cancelled(self):
         self._clear_duplicate_state(reset_filter=True)
+        self.populate_top_list()
         self.progress.hide()
         self.cancel_btn.hide()
         self.dup_btn.setText("Duplicates: not scanned")
         self.status_label.setText("Duplicate scan cancelled")
-        self.chart.invalidate_size_cache()
         self.chart.update()
 
     def _dup_thread_finished(self):
@@ -2180,6 +2412,9 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    if "--self-check" in sys.argv:
+        # Used by the build to prove safe recycling works in the packaged EXE.
+        sys.exit(1 if recycle_problem() else 0)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(ORG_NAME)

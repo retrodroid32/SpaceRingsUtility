@@ -9,7 +9,7 @@ if errorlevel 1 (
 )
 py -m pip install -r requirements-build.txt
 if errorlevel 1 goto :fail
-py -m PyInstaller --noconfirm --clean --onefile --windowed --name "SpaceRings" --icon "space_rings.ico" app.py
+py -m PyInstaller --noconfirm --clean --onefile --windowed --name "SpaceRings" --icon "space_rings.ico" --add-data "space_rings.ico;." app.py
 if errorlevel 1 goto :fail
 echo.
 echo Build complete: %CD%\dist\SpaceRings.exe

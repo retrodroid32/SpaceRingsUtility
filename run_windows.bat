@@ -7,14 +7,20 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-py -c "import PySide6, psutil, send2trash" >nul 2>nul
+py -c "import PySide6, psutil, send2trash, win32com.shell.shell" >nul 2>nul
 if errorlevel 1 (
   echo Installing Space Rings runtime dependencies...
   py -m pip install -r requirements.txt
   if errorlevel 1 goto :fail
 )
 py app.py
-exit /b %errorlevel%
+if errorlevel 1 (
+  echo.
+  echo Space Rings stopped with an error. Review the messages above.
+  pause
+  exit /b 1
+)
+exit /b 0
 :fail
 echo.
 echo Dependency installation failed. Review the messages above.

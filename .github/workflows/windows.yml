@@ -1,0 +1,58 @@
+name: Windows tests and build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Create scratch NTFS volume for the MFT test
+        shell: pwsh
+        run: |
+          $vhd = "$env:RUNNER_TEMP\scratch.vhd"
+          @"
+          create vdisk file="$vhd" maximum=128 type=expandable
+          select vdisk file="$vhd"
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick
+          assign letter=R
+          "@ | Set-Content "$env:RUNNER_TEMP\vhd.txt" -Encoding ascii
+          diskpart /s "$env:RUNNER_TEMP\vhd.txt"
+          if (-not (Test-Path R:\)) { throw "Scratch volume was not created" }
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+          SPACERINGS_NTFS_ROOT: 'R:\'
+        run: python -X faulthandler -m unittest discover -s tests -v
+      - name: Build EXE
+        shell: cmd
+        run: call build_windows.bat < nul
+      - name: Check the EXE starts and can recycle safely
+        shell: pwsh
+        run: |
+          $check = Start-Process dist\SpaceRings.exe -ArgumentList '--self-check' -Wait -PassThru
+          if ($check.ExitCode -ne 0) { throw "Self-check failed: $($check.ExitCode)" }
+          $app = Start-Process dist\SpaceRings.exe -PassThru
+          Start-Sleep 15
+          if ($app.HasExited) { throw "EXE exited early: $($app.ExitCode)" }
+          Stop-Process -Name SpaceRings -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SpaceRings-windows-exe
+          path: dist/SpaceRings.exe

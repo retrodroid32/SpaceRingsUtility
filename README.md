@@ -14,11 +14,35 @@ This refreshed package includes a reproducible regression suite and additional c
 - Retains the angular positions of omitted chart sectors and fixes stale hover/animation state.
 - Includes regression tests and the test log. No Python bytecode is distributed.
 
+## Audit fixes (2026-12-28)
+
+**Safety**
+- Deletion is refused when it could be permanent: on network and removable drives, or when `pywin32` is missing. Without `pywin32`, Send2Trash uses an older Windows API that can delete permanently without saying so.
+- Shortcut creation no longer places file names inside a PowerShell script. A name containing a curly quote could previously run commands.
+- Online-only cloud files (such as OneDrive) are never opened, so a hash scan cannot trigger mass downloads. They are left out of the totals and counted in the status bar.
+- Deleting anything inside Windows or Program Files shows an extra warning.
+
+**Correctness**
+- "Add filter…" and "Configure filters…" no longer reopen their dialog forever.
+- MFT mode works when Windows does not return a record for the root folder, instead of always falling back.
+- OneDrive folders and compressed system files are no longer skipped as if they were links. Junctions and symbolic links still are.
+- Hard links to the same data are no longer reported as recoverable duplicates.
+- Very deep folder trees, paths over 260 characters and files dated before 1970 no longer cause failures.
+- Filters accept `*.jpg`, spaces or semicolons between entries, and multi-part extensions such as `.tar.gz`. Duplicate filter names are rejected.
+- Back/Forward keep their position after a deletion, and the top list refreshes after a cancelled duplicate scan.
+
+**Interface and packaging**
+- Verifying duplicates before deletion shows progress, can be cancelled, and no longer freezes the window.
+- Large duplicate lists open and process faster.
+- The EXE includes its window icon, and batch files use Windows line endings.
+
 ### Verification and remaining limits
 
-14 regression tests passed using Python 3.12 and actual PySide6 6.12.1 on Linux in offscreen mode. Windows MFT enumeration uses a mocked Win32 API in tests; actual Administrator permissions, NTFS volume access, Windows shell properties, Recycle Bin, shortcut creation and the PyInstaller Windows executable must be validated on Windows. This is a source/build ZIP, not a precompiled EXE. The MFT engine still resolves metadata per file; logical file sizes are not allocated-on-disk sizes and do not account for compression, sparse files or hard-link storage. Duplicate recovery numbers are estimates. Recycle operations are not atomic with external filesystem changes.
+GitHub Actions runs the full test suite on Windows for every push, including a real MFT scan of a scratch NTFS volume, a real Recycle Bin deletion and a real shortcut. It then builds the EXE, checks that it starts, and attaches it to the run as an artifact.
 
-To run the regression suite on Windows after installing dependencies:
+Not covered by automated tests: the Windows Properties dialog, real OneDrive folders, and very large drives. File sizes are logical sizes, so compressed, sparse and hard-linked files can add up to more than the space used on disk. Duplicate recovery numbers are estimates. MFT mode still reads metadata per file.
+
+To run the tests locally after installing dependencies:
 `py -m unittest discover -s tests -v`
 
 ## Main features
@@ -105,10 +129,10 @@ The executable is created at:
 
 ## MFT mode notes
 
-MFT mode is available only for an **NTFS drive root**, for example `C:\`. Windows security policy can deny raw-volume access; in that case **Auto** reports the MFT failure and safely falls back to the native scanner. Explicit **MFT** mode reports the error instead of silently switching engines.
+MFT mode is available only for an **NTFS drive root**, for example `C:\`. It needs administrator rights, so right-click Space Rings and choose **Run as administrator**. Without them, **Auto** reports the MFT failure and safely falls back to the native scanner. Explicit **MFT** mode reports the error instead of silently switching engines.
 
 For arbitrary subfolders, non-NTFS removable media, and network paths, use the native scanner.
 
 ## Safety
 
-Space Rings sends deletions to the operating system Recycle Bin through `Send2Trash`. There is intentionally no permanent-delete fallback. Duplicate deletion always leaves at least one member of a group and re-verifies content before removing selected copies.
+Space Rings sends deletions to the operating system Recycle Bin through `Send2Trash` and `pywin32`. There is intentionally no permanent-delete fallback. Duplicate deletion always leaves at least one member of a group and re-verifies content before removing selected copies.
