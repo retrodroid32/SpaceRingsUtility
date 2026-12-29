@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import csv
 import ctypes
 from ctypes import wintypes
+import fnmatch
 import hashlib
 import json
 import math
@@ -29,7 +31,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -47,6 +49,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QProgressDialog,
@@ -57,6 +60,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -74,7 +78,7 @@ except Exception:
 
 APP_NAME = "Space Rings"
 ORG_NAME = "SpaceRingsUtility"
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_SYSTEM = 0x4
@@ -668,8 +672,15 @@ class DuplicateScanResult:
     skipped: int = 0
 
 
-def content_digest(path: str, cancel_cb=None) -> str:
-    """Return a BLAKE2b digest, checking cancellation between read chunks."""
+QUICK_CHECK_BYTES = 64 * 1024
+
+
+def content_digest(path: str, cancel_cb=None, limit: Optional[int] = None) -> str:
+    """Return a BLAKE2b digest, checking cancellation between read chunks.
+
+    With *limit*, only that many leading bytes are read. That can prove two
+    files differ, but never that they match.
+    """
     def identity(st):
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     def version(st):
@@ -689,10 +700,12 @@ def content_digest(path: str, cancel_cb=None) -> str:
         while True:
             if cancel_cb and cancel_cb():
                 raise DuplicateCancelled()
-            chunk = fh.read(1024 * 1024)
+            chunk = fh.read(1024 * 1024 if limit is None else limit)
             if not chunk:
                 break
             h.update(chunk)
+            if limit is not None:
+                break
         if version(os.fstat(fh.fileno())) != version(before):
             raise OSError("File changed during hashing")
     if identity(os.stat(path, follow_symlinks=False)) != identity(before):
@@ -757,37 +770,55 @@ class DuplicateWorker(QObject):
                 done = 0
                 by_hash: Dict[Tuple[int, str], List[EntryNode]] = defaultdict(list)
 
+                def digest_of(f: EntryNode, limit: Optional[int] = None) -> Optional[str]:
+                    """Digest a file, or count it as skipped and return None."""
+                    nonlocal skipped
+                    try:
+                        before = os.stat(long_path(f.path), follow_symlinks=False)
+                        if int(before.st_size) != f.size:
+                            raise OSError("File changed since the disk scan")
+                        digest = content_digest(f.path, lambda: self._cancel, limit)
+                        after = os.stat(long_path(f.path), follow_symlinks=False)
+                        if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+                            raise OSError("File changed during hashing")
+                    except OSError:
+                        skipped += 1
+                        return None
+                    f.mtime = after.st_mtime
+                    f.mtime_ns = after.st_mtime_ns
+                    return digest
+
                 for same_size in candidates:
+                    # Most same-size files already differ near the start, so
+                    # only those with matching beginnings are read in full.
+                    quick: Dict[str, List[EntryNode]] = defaultdict(list)
                     for f in same_size:
                         if self._cancel:
-                            self.cancelled.emit()
-                            return
+                            raise DuplicateCancelled()
+                        done += 1
+                        if done % 8 == 0 or done == total:
+                            self.progress.emit(done, f"Checking duplicate candidates… {done:,}/{total:,}")
                         try:
-                            before = os.stat(long_path(f.path), follow_symlinks=False)
-                            if int(before.st_size) != f.size:
-                                skipped += 1
-                                continue
-                            if self._is_repeat_link(before, seen_links):
-                                continue
-                            digest = content_digest(f.path, lambda: self._cancel)
-                            after = os.stat(long_path(f.path), follow_symlinks=False)
-                            before_ns = int(getattr(before, "st_mtime_ns", int(before.st_mtime * 1_000_000_000)))
-                            after_ns = int(getattr(after, "st_mtime_ns", int(after.st_mtime * 1_000_000_000)))
-                            if int(after.st_size) != int(before.st_size) or after_ns != before_ns:
-                                skipped += 1
-                                continue
-                            f.mtime = after.st_mtime
-                            f.mtime_ns = after_ns
-                            by_hash[(int(after.st_size), digest)].append(f)
-                        except DuplicateCancelled:
-                            self.cancelled.emit()
-                            return
-                        except (OSError, PermissionError):
+                            st = os.stat(long_path(f.path), follow_symlinks=False)
+                        except OSError:
                             skipped += 1
-                        finally:
-                            done += 1
-                            if done % 8 == 0 or done == total:
-                                self.progress.emit(done, f"Hashing duplicate candidates… {done:,}/{total:,}")
+                            continue
+                        if self._is_repeat_link(st, seen_links):
+                            continue
+                        digest = digest_of(f, QUICK_CHECK_BYTES)
+                        if digest is not None:
+                            quick[digest].append(f)
+                    for digest, group in quick.items():
+                        if len(group) < 2:
+                            continue
+                        if group[0].size <= QUICK_CHECK_BYTES:
+                            by_hash[(group[0].size, digest)].extend(group)
+                            continue
+                        for f in group:
+                            self.progress.emit(done, f"Comparing contents ({human_size(f.size)})… {done:,}/{total:,}")
+                            full = digest_of(f)
+                            if full is not None:
+                                by_hash[(f.size, full)].append(f)
                 groups = [g for g in by_hash.values() if len(g) > 1]
             else:
                 # Fast mode follows the documented name + size + modified-time
@@ -845,6 +876,7 @@ class RingChart(QWidget):
     nodeSelected = Signal(object)
     nodeActivated = Signal(object)
     goUpRequested = Signal()
+    contextRequested = Signal(object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1103,6 +1135,15 @@ class RingChart(QWidget):
             self.setToolTip(tip)
         else:
             self.setToolTip("")
+
+    def contextMenuEvent(self, event):
+        for sec in reversed(self.sectors):
+            if sec.path.contains(QPointF(event.pos())):
+                self.selected = sec.node
+                self.nodeSelected.emit(sec.node)
+                self.update()
+                self.contextRequested.emit(sec.node, event.globalPos())
+                return
 
     def leaveEvent(self, event):
         if self.hovered:
@@ -1484,7 +1525,233 @@ class DuplicateDialog(QDialog):
         self.accept()
 
 
+class FilesDialog(QDialog):
+    """Search, sort and clean up every file below one folder."""
+
+    MAX_ROWS = 1000
+    SIZES = [("Any size", 0), ("Over 1 MB", 1 << 20), ("Over 10 MB", 10 << 20), ("Over 100 MB", 100 << 20), ("Over 1 GB", 1 << 30)]
+    AGES = [("Any age", 0), ("Unchanged for 1 month", 30), ("Unchanged for 6 months", 182), ("Unchanged for 1 year", 365), ("Unchanged for 2 years", 730)]
+
+    def __init__(self, folder: EntryNode, window: "MainWindow"):
+        super().__init__(window)
+        self.window_ = window
+        # Sorted once; every search then keeps the largest-first order.
+        self.files = sorted(folder.all_files(), key=lambda n: n.size, reverse=True)
+        self.matches: List[EntryNode] = []
+        self.setWindowTitle(f"Files in {folder.path}")
+        self.resize(1000, 640)
+        layout = QVBoxLayout(self)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+
+        page = QWidget()
+        pv = QVBoxLayout(page)
+        row = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search names, for example: backup or *.iso")
+        self.search.setClearButtonEnabled(True)
+        self.size_combo = QComboBox()
+        for text, value in self.SIZES:
+            self.size_combo.addItem(text, value)
+        self.age_combo = QComboBox()
+        for text, value in self.AGES:
+            self.age_combo.addItem(text, value)
+        row.addWidget(self.search, 1)
+        row.addWidget(self.size_combo)
+        row.addWidget(self.age_combo)
+        pv.addLayout(row)
+        self.table = self._make_table(["Name", "Size", "Modified", "Folder"], stretch=3)
+        self.table.setColumnWidth(0, 300)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
+        self.table.itemSelectionChanged.connect(self._update_summary)
+        self.table.cellDoubleClicked.connect(lambda *_: self.show_in_folder())
+        QShortcut(QKeySequence("Delete"), self.table, activated=self.delete_selected, context=Qt.WidgetShortcut)
+        pv.addWidget(self.table, 1)
+        self.summary = QLabel()
+        self.summary.setObjectName("muted")
+        pv.addWidget(self.summary)
+        buttons = QHBoxLayout()
+        self.show_btn = QPushButton("Show in Folder")
+        self.show_btn.clicked.connect(self.show_in_folder)
+        export = QPushButton("Export CSV…")
+        export.clicked.connect(self.export)
+        self.delete_btn = QPushButton("Delete Selected")
+        self.delete_btn.setObjectName("danger")
+        self.delete_btn.clicked.connect(self.delete_selected)
+        buttons.addWidget(self.show_btn)
+        buttons.addWidget(export)
+        buttons.addStretch(1)
+        buttons.addWidget(self.delete_btn)
+        pv.addLayout(buttons)
+        for b in (self.show_btn, export, self.delete_btn):
+            b.setAutoDefault(False)
+        self.tabs.addTab(page, "Largest files")
+
+        self.types = self._make_table(["Type", "Files", "Total size", "Share"], stretch=0)
+        self.types.cellDoubleClicked.connect(self._open_type)
+        self.types.setToolTip("Double-click a type to list its files")
+        self.tabs.addTab(self.types, "File types")
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self.refresh)
+        self.search.textChanged.connect(lambda *_: self._timer.start())
+        self.size_combo.currentIndexChanged.connect(self.refresh)
+        self.age_combo.currentIndexChanged.connect(self.refresh)
+        self.refresh()
+        self._fill_types()
+
+    @staticmethod
+    def _make_table(headers: List[str], stretch: int) -> QTableWidget:
+        table = QTableWidget(0, len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.horizontalHeader().setSectionResizeMode(stretch, QHeaderView.Stretch)
+        table.verticalHeader().setVisible(False)
+        table.setShowGrid(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        for c in range(len(headers)):
+            if c != stretch:
+                table.setColumnWidth(c, 130)
+        return table
+
+    @staticmethod
+    def _type_of(name: str) -> str:
+        return os.path.splitext(name)[1].lower() or "(no extension)"
+
+    def refresh(self):
+        self._timer.stop()
+        words = self.search.text().lower().split()
+        min_size = self.size_combo.currentData()
+        days = self.age_combo.currentData()
+        cutoff = time.time() - days * 86400 if days else None
+
+        def name_matches(name: str) -> bool:
+            for word in words:
+                if "*" in word or "?" in word:
+                    if not fnmatch.fnmatchcase(name, word):
+                        return False
+                elif word not in name:
+                    return False
+            return True
+
+        matches = []
+        for f in self.files:
+            if f.size < min_size:
+                break  # largest first, so nothing after this can match
+            if cutoff is not None and f.mtime > cutoff:
+                continue
+            if words and not name_matches(f.name.lower()):
+                continue
+            matches.append(f)
+        self.matches = matches
+        shown = matches[: self.MAX_ROWS]
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.setRowCount(len(shown))
+        for r, f in enumerate(shown):
+            first = QTableWidgetItem(f.name)
+            first.setData(Qt.UserRole, f)
+            self.table.setItem(r, 0, first)
+            self.table.setItem(r, 1, QTableWidgetItem(human_size(f.size)))
+            self.table.setItem(r, 2, QTableWidgetItem(format_mtime(f.mtime)))
+            self.table.setItem(r, 3, QTableWidgetItem(os.path.dirname(f.path)))
+        self.table.blockSignals(False)
+        self.table.scrollToTop()
+        self._matches_text = f"{len(matches):,} files • {human_size(sum(f.size for f in matches))}"
+        if len(matches) > len(shown):
+            self._matches_text += f" • showing the {len(shown):,} largest"
+        self._update_summary()
+
+    def _fill_types(self):
+        totals: Dict[str, List[int]] = defaultdict(lambda: [0, 0])
+        for f in self.files:
+            entry = totals[self._type_of(f.name)]
+            entry[0] += 1
+            entry[1] += f.size
+        grand = sum(size for _, size in totals.values())
+        rows = sorted(totals.items(), key=lambda kv: kv[1][1], reverse=True)[: self.MAX_ROWS]
+        self.types.setRowCount(len(rows))
+        for r, (ext, (count, size)) in enumerate(rows):
+            for c, text in enumerate((ext, f"{count:,}", human_size(size), percent(size, grand))):
+                self.types.setItem(r, c, QTableWidgetItem(text))
+
+    def _open_type(self, row: int, _column: int):
+        ext = self.types.item(row, 0).text()
+        if ext.startswith("."):
+            self.search.setText("*" + ext.replace(" ", "?"))
+            self.refresh()
+            self.tabs.setCurrentIndex(0)
+
+    def selected_nodes(self) -> List[EntryNode]:
+        rows = sorted(i.row() for i in self.table.selectionModel().selectedRows())
+        return [self.table.item(r, 0).data(Qt.UserRole) for r in rows]
+
+    def _update_summary(self):
+        nodes = self.selected_nodes()
+        text = self._matches_text
+        if nodes:
+            text += f"   |   {len(nodes):,} selected • {human_size(sum(n.size for n in nodes))}"
+        self.summary.setText(text)
+        self.show_btn.setEnabled(len(nodes) == 1)
+        self.delete_btn.setEnabled(bool(nodes))
+
+    def _context_menu(self, pos):
+        nodes = self.selected_nodes()
+        if not nodes:
+            return
+        menu = QMenu(self)
+        if len(nodes) == 1:
+            menu.addAction("Open", lambda: self.window_.run_file_action("Open", open_path, nodes[0]))
+            menu.addAction("Show in Folder", self.show_in_folder)
+        menu.addAction("Copy Path", lambda: QApplication.clipboard().setText("\n".join(n.path for n in nodes)))
+        menu.addSeparator()
+        menu.addAction("Delete…", self.delete_selected)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+
+    def show_in_folder(self):
+        nodes = self.selected_nodes()
+        if len(nodes) == 1:
+            self.window_.run_file_action("Show in Folder", reveal_path, nodes[0])
+
+    def delete_selected(self):
+        deleted = {id(n) for n in self.window_.recycle_nodes(self.selected_nodes(), self)}
+        if deleted:
+            self.files = [f for f in self.files if id(f) not in deleted]
+            self.refresh()
+            self._fill_types()
+
+    def export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export CSV", "space-rings-files.csv", "CSV files (*.csv)")
+        if not path:
+            return
+        try:
+            export_csv(path, self.matches)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export CSV", str(exc))
+            return
+        QMessageBox.information(self, "Export CSV", f"Saved {len(self.matches):,} files to:\n{path}")
+
+
 # ------------------------------ Helpers ------------------------------
+def percent(part: int, whole: int) -> str:
+    return f"{100 * part / whole:.1f}%" if whole > 0 else ""
+
+
+def export_csv(path: str, files: Iterable[EntryNode]):
+    # utf-8-sig lets Excel recognise non-English names. Rows start with the
+    # full path, so a file name can never be read as a spreadsheet formula.
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["Path", "Size (bytes)", "Size", "Modified"])
+        for f in files:
+            writer.writerow([f.path, f.size, human_size(f.size), format_mtime(f.mtime)])
+
+
 def is_system_location(path: str) -> bool:
     if sys.platform != "win32":
         return False
@@ -1530,6 +1797,33 @@ def open_path(path: str):
         subprocess.Popen(["open", path])
     else:
         subprocess.Popen(["xdg-open", path])
+
+
+def reveal_path(path: str):
+    """Open the containing folder with the item selected."""
+    if sys.platform != "win32":
+        open_path(os.path.dirname(path))
+        return
+    if not os.path.lexists(path):
+        raise FileNotFoundError("This item no longer exists.")
+    explorer = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "explorer.exe")
+    # Explorer needs exactly this quoting; Windows paths cannot contain quotes.
+    subprocess.Popen(f'"{explorer}" /select,"{path}"')
+
+
+def is_admin() -> bool:
+    return sys.platform == "win32" and bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def restart_as_admin(scan_path: str) -> bool:
+    """Start an elevated copy that scans *scan_path*. False if declined."""
+    args = [scan_path] if getattr(sys, "frozen", False) else [os.path.abspath(__file__), scan_path]
+    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # the copy must unpack its own files
+    execute = ctypes.windll.shell32.ShellExecuteW
+    execute.argtypes = [wintypes.HWND] + [wintypes.LPCWSTR] * 4 + [ctypes.c_int]
+    execute.restype = ctypes.c_void_p
+    result = execute(None, "runas", sys.executable, subprocess.list2cmdline(args), None, 1)
+    return (result or 0) > 32
 
 
 def show_properties(path: str):
@@ -1598,6 +1892,7 @@ class MainWindow(QMainWindow):
         self._last_scan_engine = ""
         self._auto_dup_pending = False
         self._closing = False
+        self._restore_path = ""
         self.history: List[EntryNode] = []
         self.history_index = -1
         self.custom_filters = self._load_custom_filters()
@@ -1632,9 +1927,13 @@ class MainWindow(QMainWindow):
         self.forward_btn = self._tool_button("▶", "Forward", self.go_forward)
         disks_btn = self._tool_button("▣", "Disks", self.refresh_sources)
         scan_btn = self._tool_button("◎", "Scan", self.scan_selected_source)
+        rescan_btn = self._tool_button("↻", "Rescan", self.rescan)
+        rescan_btn.setToolTip("Scan the same location again (F5)")
+        files_btn = self._tool_button("☰", "Files", lambda: self.show_files())
+        files_btn.setToolTip("Find the largest and oldest files in this folder (Ctrl+F)")
         settings_btn = self._tool_button("⚙", "Settings", self.open_settings)
         help_btn = self._tool_button("?", "Help", self.show_help)
-        for b in (self.back_btn, self.forward_btn, disks_btn, scan_btn, settings_btn, help_btn):
+        for b in (self.back_btn, self.forward_btn, disks_btn, scan_btn, rescan_btn, files_btn, settings_btn, help_btn):
             tb.addWidget(b)
         tb.addStretch(1)
         self.filter_combo = QComboBox()
@@ -1678,10 +1977,13 @@ class MainWindow(QMainWindow):
         top_title = QLabel("TOP LIST")
         top_title.setObjectName("sectionTitle")
         lv.addWidget(top_title)
-        self.top_table = QTableWidget(0, 2)
-        self.top_table.setHorizontalHeaderLabels(["Name", "Size"])
+        self.top_table = QTableWidget(0, 3)
+        self.top_table.setHorizontalHeaderLabels(["Name", "Size", "%"])
         self.top_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.top_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.top_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.top_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.top_table.customContextMenuRequested.connect(self._top_context_menu)
         self.top_table.verticalHeader().setVisible(False)
         self.top_table.setShowGrid(False)
         self.top_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1703,6 +2005,7 @@ class MainWindow(QMainWindow):
         self.chart.nodeSelected.connect(self.set_selected)
         self.chart.nodeActivated.connect(self.navigate_to)
         self.chart.goUpRequested.connect(self.go_up)
+        self.chart.contextRequested.connect(self._node_menu)
         cv.addWidget(self.chart, 1)
         splitter.addWidget(center_frame)
 
@@ -1727,6 +2030,7 @@ class MainWindow(QMainWindow):
         rv.addSpacing(12)
         for label, icon, handler in (
             ("Open", "📂", self.open_selected),
+            ("Show in Folder", "📁", self.reveal_selected),
             ("Properties", "ⓘ", self.properties_selected),
             ("Delete", "🗑", self.delete_selected),
         ):
@@ -1768,9 +2072,23 @@ class MainWindow(QMainWindow):
         self.cancel_btn.clicked.connect(self.cancel_work)
         self.cancel_btn.hide()
         sh.addWidget(self.status_label, 1)
+        self.admin_btn = QPushButton("Restart as administrator for a faster scan")
+        self.admin_btn.clicked.connect(self.restart_elevated)
+        self.admin_btn.hide()
+        sh.addWidget(self.admin_btn)
         sh.addWidget(self.progress)
         sh.addWidget(self.cancel_btn)
         outer.addWidget(status)
+
+        for keys, handler in (
+            ("F5", self.rescan),
+            ("Ctrl+F", lambda: self.show_files()),
+            ("Backspace", self.go_up),
+            ("Alt+Left", self.go_back),
+            ("Alt+Right", self.go_forward),
+            ("Delete", self.delete_selected),
+        ):
+            QShortcut(QKeySequence(keys), self, activated=handler)
 
         self.populate_filter_combo()
         self._update_nav_buttons()
@@ -1803,6 +2121,13 @@ class MainWindow(QMainWindow):
             QComboBox QAbstractItemView { background:#0b2134; selection-background-color:#175474; }
             QListWidget, QTableWidget { background:#081726; alternate-background-color:#0b1d30; border:1px solid #173b53; color:#d9e8ef; }
             QListWidget::item:selected, QTableWidget::item:selected { background:#144d6b; }
+            QTabWidget::pane { border:1px solid #173b53; }
+            QTabBar::tab { background:#0a192b; color:#8fb0c1; padding:8px 18px; border:1px solid #173b53; }
+            QTabBar::tab:selected { background:#0d2a42; color:#68c9e7; }
+            QMenu { background:#0b2134; border:1px solid #24617d; }
+            QMenu::item { padding:6px 24px; }
+            QMenu::item:selected { background:#175474; }
+            QPushButton:disabled, QToolButton:disabled { color:#4f6b7a; border-color:#17384c; }
             QHeaderView::section { background:#0d2a42; color:#68c9e7; border:none; padding:6px; }
             QProgressBar { border:1px solid #1c5c79; background:#071522; text-align:center; color:#dcecf4; height:14px; }
             QProgressBar::chunk { background:#23a8cf; }
@@ -1855,7 +2180,25 @@ class MainWindow(QMainWindow):
         elif path:
             self.start_scan(path)
 
-    def start_scan(self, path: str):
+    def rescan(self):
+        """Scan the same location again and return to the folder being viewed."""
+        if self.root and self.current:
+            self.start_scan(self.root.path, self.current.path)
+        else:
+            self.scan_selected_source()
+
+    def restart_elevated(self):
+        if not self.root:
+            return
+        try:
+            started = restart_as_admin(self.root.path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Restart as administrator", str(exc))
+            return
+        if started:
+            self.close()
+
+    def start_scan(self, path: str, restore_path: str = ""):
         if self._closing:
             return
         if self.scan_thread is not None:
@@ -1872,6 +2215,8 @@ class MainWindow(QMainWindow):
         exclude = tuple(e.strip() for e in str(self.settings.value("scan/exclude_exts", "")).split(",") if e.strip())
         exclude_system = self.settings.value("scan/exclude_system", False, bool)
         self._auto_dup_pending = False
+        self._restore_path = restore_path
+        self.admin_btn.hide()
         self.progress.show()
         self.cancel_btn.show()
         self.status_label.setText(f"Starting {engine} scan: {path}")
@@ -1938,7 +2283,21 @@ class MainWindow(QMainWindow):
             + (f" • {stats.online_only:,} online-only not counted" if stats.online_only else "")
         )
         self._update_nav_buttons()
+        self.admin_btn.setVisible(bool(stats.fallback_reason) and sys.platform == "win32" and not is_admin())
+        self._restore_folder()
         self._auto_dup_pending = self.settings.value("duplicates/auto_scan", False, bool)
+
+    def _restore_folder(self):
+        wanted, self._restore_path = self._restore_path, ""
+        if not wanted or not self.root:
+            return
+        node = self.root
+        while node.path != wanted:
+            node = next((c for c in node.children if c.is_dir and (wanted + os.sep).startswith(c.path + os.sep)), None)
+            if node is None:
+                return  # the folder no longer exists; stay at the top
+        if node is not self.root:
+            self.navigate_to(node)
 
     def scan_failed(self, message):
         self._auto_dup_pending = False
@@ -2010,17 +2369,17 @@ class MainWindow(QMainWindow):
 
     # ----- Top list -----
     def populate_top_list(self):
-        self.top_table.setRowCount(0)
-        if not self.current:
-            return
-        nodes = self._filtered_children(self.current)
-        for node in nodes[:250]:
-            r = self.top_table.rowCount()
-            self.top_table.insertRow(r)
+        nodes = self._filtered_children(self.current)[:250] if self.current else []
+        total = self._display_size(self.current) if self.current else 0
+        self.top_table.setRowCount(len(nodes))
+        for r, node in enumerate(nodes):
+            size = self._display_size(node)
             nitem = QTableWidgetItem(("📁 " if node.is_dir else "  ") + node.name)
             nitem.setData(Qt.UserRole, node)
+            nitem.setToolTip(node.name)
             self.top_table.setItem(r, 0, nitem)
-            self.top_table.setItem(r, 1, QTableWidgetItem(human_size(self._display_size(node))))
+            self.top_table.setItem(r, 1, QTableWidgetItem(human_size(size)))
+            self.top_table.setItem(r, 2, QTableWidgetItem(percent(size, total)))
 
     def _display_size(self, node: EntryNode) -> int:
         # Share the chart's cached filtered aggregate instead of traversing
@@ -2124,21 +2483,59 @@ class MainWindow(QMainWindow):
         dup = "\nDuplicate candidate" if node.is_duplicate else ""
         self.sel_info.setText(f"{kind} • {human_size(node.size)}{dup}\n{node.path}")
 
-    def open_selected(self):
-        if not self.selected:
+    def run_file_action(self, title: str, action, node: Optional[EntryNode]):
+        if not node:
             return
         try:
-            open_path(self.selected.path)
+            action(node.path)
         except Exception as exc:
-            QMessageBox.warning(self, "Open", str(exc))
+            QMessageBox.warning(self, title, str(exc))
+
+    def open_selected(self):
+        self.run_file_action("Open", open_path, self.selected)
+
+    def reveal_selected(self):
+        self.run_file_action("Show in Folder", reveal_path, self.selected)
 
     def properties_selected(self):
-        if not self.selected:
+        self.run_file_action("Properties", show_properties, self.selected)
+
+    def _node_menu(self, node: EntryNode, global_pos):
+        menu = QMenu(self)
+        if node.is_dir:
+            menu.addAction("Look Inside", lambda: self.navigate_to(node))
+            menu.addAction("List Files…", lambda: self.show_files(node))
+        menu.addAction("Open", self.open_selected)
+        menu.addAction("Show in Folder", self.reveal_selected)
+        menu.addAction("Copy Path", lambda: QApplication.clipboard().setText(node.path))
+        menu.addAction("Properties", self.properties_selected)
+        menu.addSeparator()
+        menu.addAction("Delete…", self.delete_selected)
+        menu.exec(global_pos)
+        menu.deleteLater()
+
+    def _top_context_menu(self, pos):
+        item = self.top_table.itemAt(pos)
+        if item:
+            node = self.top_table.item(item.row(), 0).data(Qt.UserRole)
+            self.set_selected(node)
+            self._node_menu(node, self.top_table.viewport().mapToGlobal(pos))
+
+    def show_files(self, folder: Optional[EntryNode] = None):
+        folder = folder or self.current
+        if not folder:
+            QMessageBox.information(self, "Files", "Scan a drive or folder first.")
             return
+        if self.scan_thread is not None:
+            QMessageBox.information(self, "Files", "Wait for the disk scan to finish.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            show_properties(self.selected.path)
-        except Exception as exc:
-            QMessageBox.warning(self, "Properties", str(exc))
+            dialog = FilesDialog(folder, self)
+        finally:
+            QApplication.restoreOverrideCursor()
+        dialog.exec()
+        dialog.deleteLater()
 
     @staticmethod
     def _is_within(node: Optional[EntryNode], ancestor: EntryNode) -> bool:
@@ -2221,33 +2618,61 @@ class MainWindow(QMainWindow):
         self.chart.update()
 
     def delete_selected(self):
+        if self.selected:
+            self.recycle_nodes([self.selected], self)
+
+    @staticmethod
+    def _recycle_node(node: EntryNode):
+        st = os.stat(long_path(node.path), follow_symlinks=False)
+        if is_link(st):
+            raise RuntimeError("Selection is now a link; rescan before deleting.")
+        if statmod.S_ISDIR(st.st_mode) != node.is_dir:
+            raise RuntimeError("Selection changed type; rescan before deleting.")
+        if not node.is_dir:
+            DuplicateDialog._verify_snapshot(node)
+        recycle_path(node.path)
+
+    def recycle_nodes(self, nodes: List[EntryNode], parent: QWidget) -> List[EntryNode]:
+        """Confirm, move nodes to the Recycle Bin and return those that went."""
+        if not nodes:
+            return []
         if self.scan_thread is not None or self.dup_thread is not None or self._closing:
-            QMessageBox.information(self, "Delete", "Wait for background scanning to finish.")
-            return
-        node = self.selected
-        if not node:
-            return
-        if node is self.root:
-            QMessageBox.information(self, "Delete", "The scanned drive or folder itself cannot be deleted here.")
-            return
-        msg = f"Move this {'folder' if node.is_dir else 'file'} to the Recycle Bin?\n\n{node.path}\n\n{human_size(node.size)}"
-        if is_system_location(node.path):
-            msg = "WARNING: this item is inside Windows or Program Files. Removing it can break Windows or installed software.\n\n" + msg
-        if QMessageBox.question(self, "Delete", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
+            QMessageBox.information(parent, "Delete", "Wait for background scanning to finish.")
+            return []
+        if any(n is self.root for n in nodes):
+            QMessageBox.information(parent, "Delete", "The scanned drive or folder itself cannot be deleted here.")
+            return []
+        size = human_size(sum(n.size for n in nodes))
+        if len(nodes) == 1:
+            kind = "folder" if nodes[0].is_dir else "file"
+            msg = f"Move this {kind} to the Recycle Bin?\n\n{nodes[0].path}\n\n{size}"
+        else:
+            listed = "\n".join(n.path for n in nodes[:8])
+            more = f"\n…and {len(nodes) - 8:,} more" if len(nodes) > 8 else ""
+            msg = f"Move these {len(nodes):,} items to the Recycle Bin?\n\n{listed}{more}\n\n{size}"
+        if any(is_system_location(n.path) for n in nodes):
+            msg = "WARNING: this includes items inside Windows or Program Files. Removing them can break Windows or installed software.\n\n" + msg
+        if QMessageBox.question(parent, "Delete", msg, QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return []
+        deleted, failed = [], []
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            st = os.stat(long_path(node.path), follow_symlinks=False)
-            if is_link(st):
-                raise RuntimeError("Selection is now a link; rescan before deleting.")
-            if statmod.S_ISDIR(st.st_mode) != node.is_dir:
-                raise RuntimeError("Selection changed type; rescan before deleting.")
-            if not node.is_dir:
-                DuplicateDialog._verify_snapshot(node)
-            recycle_path(node.path)
-            self._apply_deleted_nodes([node])
-            self.status_label.setText("Moved to Recycle Bin • duplicate results invalidated")
-        except Exception as exc:
-            QMessageBox.warning(self, "Delete", str(exc))
+            for node in nodes:
+                try:
+                    self._recycle_node(node)
+                    deleted.append(node)
+                except Exception as exc:
+                    failed.append(f"{node.path}: {exc}")
+        finally:
+            QApplication.restoreOverrideCursor()
+        if deleted:
+            self._apply_deleted_nodes(deleted)
+            freed = human_size(sum(n.size for n in deleted))
+            self.status_label.setText(f"Moved {len(deleted):,} item(s) to the Recycle Bin • {freed} • duplicate results cleared")
+        if failed:
+            more = f"\n…and {len(failed) - 12:,} more" if len(failed) > 12 else ""
+            QMessageBox.warning(parent, "Delete", "Not deleted:\n" + "\n".join(failed[:12]) + more)
+        return deleted
 
     # ----- Duplicates -----
     def _show_duplicate_results(self):
@@ -2384,6 +2809,9 @@ class MainWindow(QMainWindow):
             "• Click chart sectors to drill into folders; click the center disc to go up.\n"
             "• Use the Filter menu to isolate file types or duplicate candidates.\n"
             "• Duplicate scan can use a fast metadata signature or content hashing.\n"
+            "• Files (Ctrl+F) finds the largest, oldest or matching files, shows file types and exports CSV.\n"
+            "• Right-click a sector or list row for more actions.\n"
+            "• F5 rescans, Backspace goes up, Alt+Left and Alt+Right go back and forward, Delete recycles.\n"
             "• Open, inspect Properties, or move selected items to the Recycle Bin.\n\n"
             "MFT mode uses NTFS/USN enumeration when scanning a Windows NTFS drive root and falls back safely in Auto mode."
         )
@@ -2421,6 +2849,10 @@ def main():
     app.setApplicationVersion(VERSION)
     win = MainWindow()
     win.show()
+    # A folder or drive given on the command line is scanned straight away.
+    start_path = next((a for a in sys.argv[1:] if os.path.isdir(a)), None)
+    if start_path:
+        QTimer.singleShot(0, lambda: win.start_scan(start_path))
     sys.exit(app.exec())
 
 

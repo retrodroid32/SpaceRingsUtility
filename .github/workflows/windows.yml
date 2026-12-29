@@ -49,7 +49,7 @@ jobs:
         run: |
           $check = Start-Process dist\SpaceRings.exe -ArgumentList '--self-check' -Wait -PassThru
           if ($check.ExitCode -ne 0) { throw "Self-check failed: $($check.ExitCode)" }
-          $app = Start-Process dist\SpaceRings.exe -PassThru
+          $app = Start-Process dist\SpaceRings.exe -ArgumentList $PWD.Path -PassThru
           Start-Sleep 15
           if ($app.HasExited) { throw "EXE exited early: $($app.ExitCode)" }
           Stop-Process -Name SpaceRings -Force
