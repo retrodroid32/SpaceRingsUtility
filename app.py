@@ -4,6 +4,7 @@ import csv
 import ctypes
 from ctypes import wintypes
 import fnmatch
+import gzip
 import hashlib
 import json
 import math
@@ -17,7 +18,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -25,6 +26,7 @@ from PySide6.QtCore import (
     QPointF,
     QRectF,
     QSettings,
+    QStandardPaths,
     QThread,
     QTimer,
     Qt,
@@ -62,6 +64,8 @@ from PySide6.QtWidgets import (
     QTableWidgetItem,
     QTabWidget,
     QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -78,7 +82,7 @@ except Exception:
 
 APP_NAME = "Space Rings"
 ORG_NAME = "SpaceRingsUtility"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 FILE_ATTRIBUTE_DIRECTORY = 0x10
 FILE_ATTRIBUTE_SYSTEM = 0x4
@@ -191,6 +195,7 @@ class ScanStats:
     elapsed: float = 0.0
     engine: str = "Native"
     fallback_reason: str = ""
+    snapshot: str = ""
 
 
 @dataclass(slots=True)
@@ -224,6 +229,329 @@ def elide_middle(text: str, limit: int = 55) -> str:
         return text
     keep = (limit - 3) // 2
     return text[:keep] + "..." + text[-keep:]
+
+
+# ------------------------------ Scan history ------------------------------
+SNAPSHOT_FOLDER_MIN = 1 << 20
+SNAPSHOT_FILE_MIN = 10 << 20
+SNAPSHOTS_KEPT = 20
+CHANGE_MIN = 2 << 20
+
+
+@dataclass(slots=True)
+class Snapshot:
+    file: str
+    taken: float
+    size: int
+    engine: str
+
+
+@dataclass(slots=True)
+class Change:
+    path: str  # relative to the scanned folder
+    before: int
+    now: int
+
+    @property
+    def delta(self) -> int:
+        return self.now - self.before
+
+
+def history_dir() -> str:
+    return os.path.join(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation), "history")
+
+
+def _snapshot_folder(root_path: str) -> str:
+    key = hashlib.blake2b(os.path.normcase(root_path).encode("utf-8", "surrogatepass"), digest_size=10).hexdigest()
+    return os.path.join(history_dir(), key)
+
+
+def snapshot_sizes(root: EntryNode) -> Dict[str, int]:
+    """Sizes of the larger folders and files, keyed by path below *root*."""
+    skip = len(root.path.rstrip("\\/")) + 1
+    sizes = {"": root.size}
+    stack = [root]
+    while stack:
+        for child in stack.pop().children:
+            if child.size >= (SNAPSHOT_FOLDER_MIN if child.is_dir else SNAPSHOT_FILE_MIN):
+                sizes[child.path[skip:]] = child.size
+                if child.is_dir:
+                    stack.append(child)
+    return sizes
+
+
+def save_snapshot(root: EntryNode, engine: str, options: dict) -> str:
+    """Store the sizes of a finished scan and return the file written."""
+    folder = _snapshot_folder(root.path)
+    os.makedirs(folder, exist_ok=True)
+    now = time.time_ns()
+    path = os.path.join(folder, f"{now}.json.gz")
+    meta = {"root": root.path, "taken": now / 1e9, "size": root.size, "engine": engine, "options": options}
+    partial = path + ".tmp"
+    with gzip.open(partial, "wt", encoding="ascii") as fh:
+        fh.write(json.dumps(meta) + "\n")
+        fh.write(json.dumps(snapshot_sizes(root)) + "\n")
+    os.replace(partial, path)
+    saved = sorted(n for n in os.listdir(folder) if n.endswith(".json.gz"))
+    for name in saved[:-SNAPSHOTS_KEPT]:
+        os.remove(os.path.join(folder, name))
+    return path
+
+
+def list_snapshots(root_path: str, options: dict) -> List[Snapshot]:
+    """Earlier scans of the same place with the same exclusions, newest first."""
+    folder = _snapshot_folder(root_path)
+    try:
+        names = sorted((n for n in os.listdir(folder) if n.endswith(".json.gz")), reverse=True)
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            with gzip.open(path, "rt", encoding="ascii") as fh:
+                meta = json.loads(fh.readline())
+            if meta["options"] == options:
+                out.append(Snapshot(path, float(meta["taken"]), int(meta["size"]), str(meta["engine"])))
+        except (OSError, EOFError, ValueError, KeyError, TypeError):
+            continue  # a damaged file only loses that one comparison
+    return out
+
+
+def load_snapshot(path: str) -> Dict[str, int]:
+    with gzip.open(path, "rt", encoding="ascii") as fh:
+        fh.readline()
+        return {str(k): int(v) for k, v in json.loads(fh.readline()).items()}
+
+
+def compare_sizes(before: Dict[str, int], now: Dict[str, int]) -> List[Change]:
+    """Return the most specific places that changed, biggest change first.
+
+    A folder is left out when one item inside it explains at least 80% of its
+    change, so the list names the cause instead of every folder above it.
+    """
+    changes = {}
+    for path in before.keys() | now.keys():
+        change = Change(path, before.get(path, 0), now.get(path, 0))
+        if path and abs(change.delta) >= CHANGE_MIN:
+            changes[path] = change
+    explained = set()
+    for path, change in changes.items():
+        parent = changes.get(os.path.dirname(path))
+        if parent and change.delta * parent.delta > 0 and abs(change.delta) >= 0.8 * abs(parent.delta):
+            explained.add(parent.path)
+    return sorted((c for p, c in changes.items() if p not in explained), key=lambda c: abs(c.delta), reverse=True)
+
+
+# ------------------------------ Cleanup suggestions ------------------------------
+CLEANUP_ITEMS_MAX = 5000
+TEMP_MIN_AGE = 7 * 86400
+INSTALLER_MIN_AGE = 30 * 86400
+INSTALLER_EXTENSIONS = (".exe", ".msi", ".msix", ".msixbundle", ".appx", ".appxbundle")
+CHROMIUM_BROWSERS = (
+    ("Google Chrome", "chrome.exe", ("Google", "Chrome", "User Data")),
+    ("Microsoft Edge", "msedge.exe", ("Microsoft", "Edge", "User Data")),
+    ("Brave", "brave.exe", ("BraveSoftware", "Brave-Browser", "User Data")),
+    ("Vivaldi", "vivaldi.exe", ("Vivaldi", "User Data")),
+)
+
+
+@dataclass(slots=True)
+class CleanupItem:
+    path: str
+    size: int
+
+
+@dataclass(slots=True)
+class CleanupGroup:
+    title: str
+    detail: str
+    items: List[CleanupItem] = field(default_factory=list)
+    suggested: bool = True
+    min_age: float = 0.0   # items newer than this many seconds are never touched
+    process: str = ""      # must not be running while items are removed
+    info_size: int = 0     # for groups that are only reported
+
+    @property
+    def size(self) -> int:
+        return self.info_size or sum(i.size for i in self.items)
+
+
+def measure(path: str, cancelled: Callable[[], bool] = lambda: False) -> Tuple[int, float]:
+    """Return (size, newest timestamp) of a file or folder, not following links.
+
+    Creation time counts too: freshly unpacked files often carry old
+    modification dates. Raises OSError if anything inside cannot be read.
+    """
+    def newest_of(st) -> float:
+        return max(st.st_mtime, st.st_ctime, getattr(st, "st_birthtime", 0.0))
+
+    st = os.stat(long_path(path), follow_symlinks=False)
+    if is_link(st):
+        raise OSError("Links are not cleaned up")
+    size, newest = (0 if statmod.S_ISDIR(st.st_mode) else st.st_size), newest_of(st)
+    stack = [path] if statmod.S_ISDIR(st.st_mode) else []
+    while stack:
+        if cancelled():
+            raise DuplicateCancelled()
+        folder = stack.pop()
+        with os.scandir(long_path(folder)) as entries:
+            for entry in entries:
+                st = entry.stat(follow_symlinks=False)
+                newest = max(newest, newest_of(st))
+                if is_link(st):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(os.path.join(folder, entry.name))
+                else:
+                    size += st.st_size
+    return size, newest
+
+
+def _cleanup_base(path: str, env: Mapping[str, str]) -> str:
+    """Resolve a cleanup folder, or return "" if it is missing or too broad.
+
+    TEMP is only a setting. If it points at a drive, the user's profile or
+    Windows itself, its contents are not temporary files.
+    """
+    if not path or not os.path.isabs(path) or not os.path.isdir(path):
+        return ""
+    base = os.path.realpath(path)
+    if os.path.dirname(base) == base:
+        return ""
+    inside = os.path.normcase(base) + os.sep
+    for var in ("USERPROFILE", "SystemRoot", "LOCALAPPDATA", "APPDATA", "ProgramFiles", "ProgramData"):
+        value = env.get(var)
+        if value and (os.path.normcase(os.path.realpath(value)) + os.sep).startswith(inside):
+            return ""
+    return base
+
+
+def _old_entries(base: str, min_age: float, now: float, cancelled, accept=None) -> List[CleanupItem]:
+    items = []
+    own_files = os.path.normcase(os.path.realpath(getattr(sys, "_MEIPASS", "") or os.devnull))
+    try:
+        names = os.listdir(base) if base else []
+    except OSError:
+        return []
+    for name in names:
+        path = os.path.join(base, name)
+        if (accept and not accept(path)) or os.path.normcase(path) == own_files:
+            continue
+        try:
+            size, newest = measure(path, cancelled)
+        except OSError:
+            continue
+        if now - newest >= min_age:
+            items.append(CleanupItem(path, size))
+    items.sort(key=lambda i: i.size, reverse=True)
+    return items[:CLEANUP_ITEMS_MAX]
+
+
+def find_cleanup(env: Mapping[str, str], downloads: str, now: float, cancelled: Callable[[], bool]) -> List[CleanupGroup]:
+    """Look for space that is usually safe to clear, in known places only."""
+    groups = []
+    windows = env.get("SystemRoot", "")
+    local = env.get("LOCALAPPDATA", "")
+
+    temp = _cleanup_base(env.get("TEMP", ""), env)
+    groups.append(CleanupGroup(
+        "Your temporary files", "Left behind by programs and untouched for over 7 days.",
+        _old_entries(temp, TEMP_MIN_AGE, now, cancelled), min_age=TEMP_MIN_AGE))
+    windows_temp = _cleanup_base(os.path.join(windows, "Temp") if windows else "", env)
+    if windows_temp and windows_temp != temp:
+        groups.append(CleanupGroup(
+            "Windows temporary files", "Untouched for over 7 days. Some need administrator rights.",
+            _old_entries(windows_temp, TEMP_MIN_AGE, now, cancelled), min_age=TEMP_MIN_AGE))
+    dumps = _cleanup_base(os.path.join(local, "CrashDumps") if local else "", env)
+    groups.append(CleanupGroup(
+        "Crash dumps", "Saved when programs crashed over 7 days ago. Only useful for troubleshooting.",
+        _old_entries(dumps, TEMP_MIN_AGE, now, cancelled), min_age=TEMP_MIN_AGE))
+
+    def add_browser(name: str, process: str, folders: List[str]):
+        items = []
+        for folder in folders:
+            try:
+                items.append(CleanupItem(folder, measure(folder, cancelled)[0]))
+            except OSError:
+                continue
+        groups.append(CleanupGroup(
+            f"{name} cache", "Copies of websites. Passwords, history and sign-ins are not touched.",
+            [i for i in items if i.size], process=process))
+
+    def subfolders(path: str) -> List[str]:
+        try:
+            return [os.path.join(path, n) for n in os.listdir(path)]
+        except OSError:
+            return []
+
+    if local:
+        for name, process, parts in CHROMIUM_BROWSERS:
+            profiles = [p for p in subfolders(os.path.join(local, *parts)) if os.path.isfile(os.path.join(p, "Preferences"))]
+            add_browser(name, process, [os.path.join(p, c) for p in profiles for c in ("Cache", "Code Cache", "GPUCache")])
+        add_browser("Firefox", "firefox.exe",
+                    [os.path.join(p, "cache2") for p in subfolders(os.path.join(local, "Mozilla", "Firefox", "Profiles"))])
+
+    groups.append(CleanupGroup(
+        "Old installers in Downloads", "Setup files over 30 days old. Check them first: some may be programs you still run.",
+        _old_entries(downloads if downloads and os.path.isdir(downloads) else "", INSTALLER_MIN_AGE, now, cancelled,
+                     lambda p: p.lower().endswith(INSTALLER_EXTENSIONS) and os.path.isfile(p)),
+        suggested=False, min_age=INSTALLER_MIN_AGE))
+
+    leftovers = 0
+    if windows:
+        for folder in (os.path.join(windows, "SoftwareDistribution", "Download"),
+                       os.path.join(os.path.splitdrive(windows)[0] + os.sep, "Windows.old")):
+            try:
+                leftovers += measure(folder, cancelled)[0]
+            except OSError:
+                continue
+    groups.append(CleanupGroup("Windows Update leftovers", "Windows must remove these itself. Use the Windows Storage Settings button.", info_size=leftovers))
+    groups.append(CleanupGroup("Already in the Recycle Bin", "This space is freed only when you empty the Recycle Bin.", info_size=recycle_bin_size()))
+    return sorted((g for g in groups if g.size), key=lambda g: (not g.items, -g.size))
+
+
+def clean_items(selection: List[Tuple[CleanupGroup, List[CleanupItem]]], now: float, cancelled, progress):
+    """Recycle the chosen items. Returns (removed items, failure messages)."""
+    removed: List[CleanupItem] = []
+    failed: List[str] = []
+    done = 0
+    for group, items in selection:
+        for item in items:
+            if cancelled():
+                return removed, failed
+            done += 1
+            progress(done, item.path)
+            try:
+                if group.process and process_running(group.process):
+                    raise RuntimeError("close the browser first")
+                newest = measure(item.path, cancelled)[1]
+                if group.min_age and now - newest < group.min_age:
+                    raise RuntimeError("used recently, so it was kept")
+                recycle_path(item.path)
+                removed.append(item)
+            except DuplicateCancelled:
+                return removed, failed
+            except Exception as exc:
+                failed.append(f"{item.path}: {exc}")
+    return removed, failed
+
+
+def process_running(name: str) -> bool:
+    if not psutil:
+        return False
+    return any((p.info["name"] or "").lower() == name for p in psutil.process_iter(["name"]))
+
+
+def recycle_bin_size() -> int:
+    if sys.platform != "win32":
+        return 0
+
+    class SHQUERYRBINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("i64Size", ctypes.c_longlong), ("i64NumItems", ctypes.c_longlong)]
+    info = SHQUERYRBINFO()
+    info.cbSize = ctypes.sizeof(info)
+    return int(info.i64Size) if ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(info)) == 0 else 0
 
 
 # ------------------------------ Windows MFT/USN engine ------------------------------
@@ -433,14 +761,19 @@ class ScanWorker(QObject):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, path: str, engine: str, exclude_exts: Tuple[str, ...], exclude_system: bool):
+    def __init__(self, path: str, engine: str, exclude_exts: Tuple[str, ...], exclude_system: bool, save_history: bool = False):
         super().__init__()
+        self.save_history = save_history
         self.path = os.path.abspath(path)
         self.engine = engine
         self.exclude_exts = tuple(parse_extensions(",".join(exclude_exts)))
         self.exclude_system = exclude_system
         self._cancel = False
         self._last_emit = 0.0
+
+    def options(self) -> dict:
+        """Settings that change totals; only matching scans are compared."""
+        return {"exclude_exts": sorted(self.exclude_exts), "exclude_system": bool(self.exclude_system)}
 
     def stop(self):
         self._cancel = True
@@ -480,6 +813,11 @@ class ScanWorker(QObject):
                 return
             root.sort_recursive()
             stats.elapsed = time.monotonic() - start
+            if self.save_history:
+                try:
+                    stats.snapshot = save_snapshot(root, stats.engine, self.options())
+                except OSError:
+                    pass  # history is a convenience; the scan itself is fine
             self.finished.emit(root, stats)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -1275,12 +1613,15 @@ class SettingsDialog(QDialog):
         self.hash_default.setChecked(settings.value("duplicates/hash", False, bool))
         self.exclude_system = QCheckBox("Exclude Windows system files")
         self.exclude_system.setChecked(settings.value("scan/exclude_system", False, bool))
+        self.save_history = QCheckBox("Remember folder sizes to show what changed")
+        self.save_history.setChecked(settings.value("history/save", True, bool))
         self.exclude_exts = QLineEdit(settings.value("scan/exclude_exts", ""))
         self.exclude_exts.setPlaceholderText(".tmp, .bak")
         form.addRow("Scan engine", self.engine)
         form.addRow("Minimum chart sector", self.min_angle)
         form.addRow("Duplicate detection", self.auto_duplicates)
         form.addRow("Duplicate method", self.hash_default)
+        form.addRow("Scan history", self.save_history)
         form.addRow("Exclusions", self.exclude_system)
         form.addRow("Excluded extensions", self.exclude_exts)
         note = QLabel("MFT mode uses NTFS FSCTL_ENUM_USN_DATA and is available only when scanning an NTFS drive root. Auto may fall back to the native file enumerator if MFT access is unavailable. This fallback affects only the disk scan engine; duplicate detection still runs afterward when enabled.")
@@ -1297,6 +1638,7 @@ class SettingsDialog(QDialog):
         self.settings.setValue("chart/min_angle", self.min_angle.value())
         self.settings.setValue("duplicates/auto_scan", self.auto_duplicates.isChecked())
         self.settings.setValue("duplicates/hash", self.hash_default.isChecked())
+        self.settings.setValue("history/save", self.save_history.isChecked())
         self.settings.setValue("scan/exclude_system", self.exclude_system.isChecked())
         self.settings.setValue("scan/exclude_exts", self.exclude_exts.text().strip())
         self.accept()
@@ -1737,7 +2079,310 @@ class FilesDialog(QDialog):
         QMessageBox.information(self, "Export CSV", f"Saved {len(self.matches):,} files to:\n{path}")
 
 
+class ChangesDialog(QDialog):
+    """Show what grew or shrank since an earlier scan of the same place."""
+
+    def __init__(self, root: EntryNode, engine: str, snapshots: List[Snapshot], parent=None):
+        super().__init__(parent)
+        self.root = root
+        self.engine = engine
+        self.now = snapshot_sizes(root)
+        self.changes: List[Change] = []
+        self.chosen = ""
+        self.setWindowTitle(f"What changed in {root.path}")
+        self.resize(900, 600)
+        layout = QVBoxLayout(self)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Compare with"))
+        self.combo = QComboBox()
+        for snap in snapshots:
+            self.combo.addItem(f"{format_mtime(snap.taken)}  •  {human_size(snap.size)}", snap)
+        row.addWidget(self.combo)
+        row.addStretch(1)
+        clear = QPushButton("Clear History…")
+        clear.setAutoDefault(False)
+        clear.clicked.connect(self.clear_history)
+        row.addWidget(clear)
+        layout.addLayout(row)
+        self.headline = QLabel()
+        self.headline.setObjectName("selectionName")
+        layout.addWidget(self.headline)
+        self.table = FilesDialog._make_table(["Location", "Before", "Now", "Change"], stretch=0)
+        self.table.cellDoubleClicked.connect(self._open_row)
+        layout.addWidget(self.table, 1)
+        self.note = QLabel()
+        self.note.setObjectName("muted")
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        self.combo.currentIndexChanged.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self):
+        snap = self.combo.currentData()
+        note = "Double-click a row to look inside. Changes under 2 MB are not listed."
+        try:
+            before = load_snapshot(snap.file)
+        except (OSError, EOFError, ValueError, AttributeError):
+            self.changes = []
+            self.headline.setText("That earlier scan could not be read.")
+            self.table.setRowCount(0)
+            return
+        self.changes = compare_sizes(before, self.now)[:1000]
+        delta = self.root.size - snap.size
+        when = format_mtime(snap.taken)
+        if abs(delta) < 1024:
+            self.headline.setText(f"No overall change since {when}")
+        else:
+            self.headline.setText(f"{'Grew' if delta > 0 else 'Shrank'} by {human_size(abs(delta))} since {when}")
+        if snap.engine.startswith("Native") != self.engine.startswith("Native"):
+            note += " The two scans used different engines, which can see different files, so some differences may not be real changes."
+        self.note.setText(note)
+        self.table.setRowCount(len(self.changes))
+        for r, change in enumerate(self.changes):
+            cells = (
+                change.path,
+                human_size(change.before) if change.before else "—",
+                human_size(change.now) if change.now else "—",
+                signed_size(change.delta),
+            )
+            for c, text in enumerate(cells):
+                self.table.setItem(r, c, QTableWidgetItem(text))
+            self.table.item(r, 0).setToolTip(change.path)
+            self.table.item(r, 3).setForeground(QColor("#ff9a76" if change.delta > 0 else "#7fe0a8"))
+
+    def _open_row(self, row: int, _column: int):
+        self.chosen = self.changes[row].path
+        self.accept()
+
+    def clear_history(self):
+        if QMessageBox.question(
+            self, "Clear history", "Forget every earlier scan of all drives and folders? Your files are not affected.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes:
+            shutil.rmtree(history_dir(), ignore_errors=True)
+            self.reject()
+
+
+class TaskThread(QThread):
+    """Run one function away from the window. It gets this thread to report to."""
+
+    progress = Signal(int, str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, work: Callable, parent=None):
+        super().__init__(parent)
+        self._work = work
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def cancelled(self) -> bool:
+        return self._cancel
+
+    def run(self):
+        try:
+            result = self._work(self)
+        except DuplicateCancelled:
+            return
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        self.succeeded.emit(result)
+
+
+class CleanupDialog(QDialog):
+    """Suggest space that is usually safe to clear; nothing goes unasked."""
+
+    def __init__(self, parent=None, finder: Optional[Callable] = None):
+        super().__init__(parent)
+        self.removed: List[CleanupItem] = []
+        self.task: Optional[TaskThread] = None
+        self._finder = finder or (lambda task: find_cleanup(
+            os.environ, QStandardPaths.writableLocation(QStandardPaths.DownloadLocation), time.time(), task.cancelled))
+        self.setWindowTitle("Cleanup suggestions")
+        self.resize(1120, 640)
+        layout = QVBoxLayout(self)
+        intro = QLabel("Ticked items are usually safe to clear. They move to the Recycle Bin, so you can restore them. "
+                       "The space is freed when you empty the Recycle Bin.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Item", "Size", "About"])
+        self.tree.setColumnWidth(0, 380)
+        self.tree.setColumnWidth(1, 100)
+        self.tree.itemChanged.connect(lambda *_: self._timer.start())
+        layout.addWidget(self.tree, 1)
+        self.summary = QLabel()
+        self.summary.setObjectName("muted")
+        layout.addWidget(self.summary)
+        self.bar = QProgressBar()
+        layout.addWidget(self.bar)
+        row = QHBoxLayout()
+        for text, target in (("Open Recycle Bin", "shell:RecycleBinFolder"), ("Windows Storage Settings", "ms-settings:storagesense")):
+            b = QPushButton(text)
+            b.setAutoDefault(False)
+            b.setEnabled(sys.platform == "win32")
+            b.clicked.connect(lambda _=False, t=target: self._open_windows(t))
+            row.addWidget(b)
+        row.addStretch(1)
+        self.clean_btn = QPushButton("Move to Recycle Bin")
+        self.clean_btn.setObjectName("danger")
+        self.clean_btn.setAutoDefault(False)
+        self.clean_btn.clicked.connect(self.clean)
+        row.addWidget(self.clean_btn)
+        close = QPushButton("Close")
+        close.setAutoDefault(False)
+        close.clicked.connect(self.reject)
+        row.addWidget(close)
+        layout.addLayout(row)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._update_summary)
+        self.look()
+
+    def _start(self, work: Callable, done: Callable):
+        self.bar.show()
+        self.clean_btn.setEnabled(False)
+        self.tree.setEnabled(False)
+        self.task = TaskThread(work, self)
+        self.task.succeeded.connect(done)
+        self.task.failed.connect(self._failed)
+        self.task.progress.connect(self._progress)
+        self.task.start()
+
+    def _finish_task(self):
+        if self.task:
+            self.task.wait()
+            self.task.deleteLater()
+            self.task = None
+        self.bar.hide()
+        self.tree.setEnabled(True)
+
+    def _failed(self, message: str):
+        self._finish_task()
+        self._update_summary()
+        QMessageBox.warning(self, "Cleanup", message)
+
+    def _progress(self, count: int, path: str):
+        self.bar.setValue(count)
+        self.summary.setText(f"Moving {elide_middle(path, 90)}")
+
+    def look(self):
+        self.bar.setRange(0, 0)
+        self.summary.setText("Looking for space to clear…")
+        self._start(self._finder, self._found)
+
+    def _found(self, groups: List[CleanupGroup]):
+        self._finish_task()
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        for group in groups:
+            top = QTreeWidgetItem([group.title, human_size(group.size), group.detail])
+            top.setData(0, Qt.UserRole, group)
+            top.setToolTip(2, group.detail)
+            self.tree.addTopLevelItem(top)
+            if not group.items:
+                continue
+            top.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+            for item in group.items:
+                child = QTreeWidgetItem([item.path, human_size(item.size), ""])
+                child.setData(0, Qt.UserRole, item)
+                child.setToolTip(0, item.path)
+                child.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+                child.setCheckState(0, Qt.Checked if group.suggested else Qt.Unchecked)
+                top.addChild(child)
+        self.tree.blockSignals(False)
+        self._update_summary()
+
+    def selection(self) -> List[Tuple[CleanupGroup, List[CleanupItem]]]:
+        out = []
+        for i in range(self.tree.topLevelItemCount()):
+            top = self.tree.topLevelItem(i)
+            items = [top.child(c).data(0, Qt.UserRole) for c in range(top.childCount()) if top.child(c).checkState(0) == Qt.Checked]
+            if items:
+                out.append((top.data(0, Qt.UserRole), items))
+        return out
+
+    def _update_summary(self):
+        if self.task:
+            return
+        chosen = [i for _, items in self.selection() for i in items]
+        if not self.tree.topLevelItemCount():
+            self.summary.setText("Nothing to suggest. This PC is already tidy.")
+        else:
+            self.summary.setText(f"{len(chosen):,} items ticked • {human_size(sum(i.size for i in chosen))}")
+        self.clean_btn.setEnabled(bool(chosen))
+
+    def clean(self):
+        chosen = self.selection()
+        items = [i for _, group_items in chosen for i in group_items]
+        if not items or self.task:
+            return
+        problem = recycle_problem()
+        if problem:
+            QMessageBox.warning(self, "Cleanup", problem)
+            return
+        busy = [g.title for g, _ in chosen if g.process and process_running(g.process)]
+        if busy:
+            QMessageBox.information(self, "Cleanup", "Close these browsers first, or untick them:\n\n" + "\n".join(busy))
+            return
+        groups = "\n".join(f"• {g.title}: {human_size(sum(i.size for i in its))}" for g, its in chosen)
+        if QMessageBox.question(
+            self, "Cleanup",
+            f"Move {len(items):,} items ({human_size(sum(i.size for i in items))}) to the Recycle Bin?\n\n{groups}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        self.bar.setRange(0, len(items))
+        self._start(lambda task: clean_items(chosen, time.time(), task.cancelled, task.progress.emit), self._cleaned)
+
+    def _cleaned(self, result):
+        removed, failed = result
+        self._finish_task()
+        self.removed.extend(removed)
+        text = f"Moved {len(removed):,} items ({human_size(sum(i.size for i in removed))}) to the Recycle Bin."
+        if removed:
+            text += "\n\nEmpty the Recycle Bin when you are ready to free the space."
+        if failed:
+            more = f"\n…and {len(failed) - 10:,} more" if len(failed) > 10 else ""
+            text += "\n\nKept, usually because they are in use:\n" + "\n".join(failed[:10]) + more
+        QMessageBox.information(self, "Cleanup", text)
+        self.look()
+
+    def _open_windows(self, target: str):
+        try:
+            os.startfile(target)  # type: ignore[attr-defined]
+        except OSError as exc:
+            QMessageBox.warning(self, "Cleanup", str(exc))
+
+    def done(self, result: int):
+        # Stop background work before the window goes away. Anything already
+        # recycled is still recorded so the chart can be corrected.
+        if self.task:
+            task = self.task
+            task.cancel()
+            task.succeeded.disconnect()
+            task.failed.disconnect()
+            task.succeeded.connect(self._collect)
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            task.wait()
+            QApplication.processEvents()
+            QApplication.restoreOverrideCursor()
+            self.task = None
+        super().done(result)
+
+    def _collect(self, result):
+        if isinstance(result, tuple):
+            self.removed.extend(result[0])
+
+
 # ------------------------------ Helpers ------------------------------
+def signed_size(delta: int) -> str:
+    return ("+" if delta > 0 else "−" if delta < 0 else "") + human_size(abs(delta))
+
+
 def percent(part: int, whole: int) -> str:
     return f"{100 * part / whole:.1f}%" if whole > 0 else ""
 
@@ -1893,6 +2538,9 @@ class MainWindow(QMainWindow):
         self._auto_dup_pending = False
         self._closing = False
         self._restore_path = ""
+        self._snapshot = ""
+        self._scan_options: dict = {}
+        self._pending_options: dict = {}
         self.history: List[EntryNode] = []
         self.history_index = -1
         self.custom_filters = self._load_custom_filters()
@@ -1931,9 +2579,13 @@ class MainWindow(QMainWindow):
         rescan_btn.setToolTip("Scan the same location again (F5)")
         files_btn = self._tool_button("☰", "Files", lambda: self.show_files())
         files_btn.setToolTip("Find the largest and oldest files in this folder (Ctrl+F)")
+        changes_btn = self._tool_button("Δ", "Changes", self.show_changes)
+        changes_btn.setToolTip("See what grew or shrank since an earlier scan")
+        cleanup_btn = self._tool_button("✦", "Cleanup", self.show_cleanup)
+        cleanup_btn.setToolTip("Suggest space that is usually safe to clear")
         settings_btn = self._tool_button("⚙", "Settings", self.open_settings)
         help_btn = self._tool_button("?", "Help", self.show_help)
-        for b in (self.back_btn, self.forward_btn, disks_btn, scan_btn, rescan_btn, files_btn, settings_btn, help_btn):
+        for b in (self.back_btn, self.forward_btn, disks_btn, scan_btn, rescan_btn, files_btn, changes_btn, cleanup_btn, settings_btn, help_btn):
             tb.addWidget(b)
         tb.addStretch(1)
         self.filter_combo = QComboBox()
@@ -2097,7 +2749,7 @@ class MainWindow(QMainWindow):
         b = QToolButton()
         b.setText(f"{icon_text}\n{caption}")
         b.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        b.setMinimumSize(72, 56)
+        b.setMinimumSize(64, 56)
         b.clicked.connect(handler)
         return b
 
@@ -2119,8 +2771,8 @@ class MainWindow(QMainWindow):
             QPushButton#danger:hover { background:#47202d; border-color:#df6b82; }
             QComboBox, QLineEdit, QSpinBox { background:#071522; color:#dcedf5; border:1px solid #24617d; border-radius:3px; padding:6px; }
             QComboBox QAbstractItemView { background:#0b2134; selection-background-color:#175474; }
-            QListWidget, QTableWidget { background:#081726; alternate-background-color:#0b1d30; border:1px solid #173b53; color:#d9e8ef; }
-            QListWidget::item:selected, QTableWidget::item:selected { background:#144d6b; }
+            QListWidget, QTableWidget, QTreeWidget { background:#081726; alternate-background-color:#0b1d30; border:1px solid #173b53; color:#d9e8ef; }
+            QListWidget::item:selected, QTableWidget::item:selected, QTreeWidget::item:selected { background:#144d6b; }
             QTabWidget::pane { border:1px solid #173b53; }
             QTabBar::tab { background:#0a192b; color:#8fb0c1; padding:8px 18px; border:1px solid #173b53; }
             QTabBar::tab:selected { background:#0d2a42; color:#68c9e7; }
@@ -2133,9 +2785,11 @@ class MainWindow(QMainWindow):
             QProgressBar::chunk { background:#23a8cf; }
             QLabel, QRadioButton, QCheckBox { background:transparent; }
             QRadioButton, QCheckBox { color:#cce0ea; spacing:7px; }
-            QRadioButton::indicator, QCheckBox::indicator, QTableWidget::indicator { width:12px; height:12px; border:1px solid #2db4df; background:#071522; }
+            QRadioButton::indicator, QCheckBox::indicator, QTableWidget::indicator, QTreeWidget::indicator { width:12px; height:12px; border:1px solid #2db4df; background:#071522; }
             QRadioButton::indicator { border-radius:7px; }
-            QRadioButton::indicator:checked, QCheckBox::indicator:checked, QTableWidget::indicator:checked { background:#2db4df; }
+            QRadioButton::indicator:checked, QCheckBox::indicator:checked, QTableWidget::indicator:checked, QTreeWidget::indicator:checked { background:#2db4df; }
+            QTreeWidget::item { padding:3px 0; }
+            QTreeWidget::indicator:indeterminate { background:#17607a; }
             QSplitter::handle { background:#14354b; width:1px; }
         """)
 
@@ -2221,7 +2875,8 @@ class MainWindow(QMainWindow):
         self.cancel_btn.show()
         self.status_label.setText(f"Starting {engine} scan: {path}")
         self.scan_thread = QThread(self)
-        self.scan_worker = ScanWorker(path, engine, exclude, exclude_system)
+        self.scan_worker = ScanWorker(path, engine, exclude, exclude_system, self.settings.value("history/save", True, bool))
+        self._pending_options = self.scan_worker.options()
         self.scan_worker.moveToThread(self.scan_thread)
         self.scan_thread.started.connect(self.scan_worker.run)
         self.scan_worker.progress.connect(self.scan_progress)
@@ -2277,10 +2932,15 @@ class MainWindow(QMainWindow):
         self.progress.hide()
         self.cancel_btn.hide()
         self._last_scan_engine = stats.engine
+        self._snapshot = stats.snapshot
+        self._scan_options = self._pending_options
+        earlier = self._earlier_snapshots()
+        changed = f" • {signed_size(root.size - earlier[0].size)} since last scan" if earlier and root.size != earlier[0].size else ""
         self.status_label.setToolTip(stats.fallback_reason)
         self.status_label.setText(
             f"Scan complete • {stats.files:,} files • {stats.folders:,} folders • {human_size(root.size)} • {stats.elapsed:.1f}s • {stats.engine} • {stats.inaccessible:,} skipped/inaccessible"
             + (f" • {stats.online_only:,} online-only not counted" if stats.online_only else "")
+            + changed
         )
         self._update_nav_buttons()
         self.admin_btn.setVisible(bool(stats.fallback_reason) and sys.platform == "win32" and not is_admin())
@@ -2520,6 +3180,61 @@ class MainWindow(QMainWindow):
             node = self.top_table.item(item.row(), 0).data(Qt.UserRole)
             self.set_selected(node)
             self._node_menu(node, self.top_table.viewport().mapToGlobal(pos))
+
+    def _earlier_snapshots(self) -> List[Snapshot]:
+        if not self.root:
+            return []
+        return [s for s in list_snapshots(self.root.path, self._scan_options) if s.file != self._snapshot]
+
+    def _find_folder(self, path: str) -> Optional[EntryNode]:
+        """Find the closest scanned folder at or above *path*."""
+        node = self.root
+        target = os.path.normcase(path) + os.sep
+        while node:
+            deeper = next((c for c in node.children if c.is_dir and target.startswith(os.path.normcase(c.path) + os.sep)), None)
+            if deeper is None:
+                return node
+            node = deeper
+        return None
+
+    def show_changes(self):
+        if not self.root:
+            QMessageBox.information(self, "Changes", "Scan a drive or folder first.")
+            return
+        earlier = self._earlier_snapshots()
+        if not earlier:
+            text = ("There is no earlier scan of this location to compare with yet.\n\n"
+                    "Space Rings remembers folder sizes after each scan. Scan here again later to see what changed.")
+            if not self.settings.value("history/save", True, bool):
+                text = "Scan history is turned off. Turn it on in Settings, then scan now and again later to see what changed."
+            QMessageBox.information(self, "Changes", text)
+            return
+        dialog = ChangesDialog(self.root, self._last_scan_engine, earlier, self)
+        dialog.exec()
+        if dialog.chosen:
+            folder = self._find_folder(os.path.join(self.root.path, dialog.chosen))
+            if folder and folder is not self.current:
+                self.navigate_to(folder)
+        dialog.deleteLater()
+
+    def show_cleanup(self):
+        if self.scan_thread is not None or self.dup_thread is not None:
+            QMessageBox.information(self, "Cleanup", "Wait for background scanning to finish.")
+            return
+        dialog = CleanupDialog(self)
+        dialog.exec()
+        nodes = []
+        if self.root:
+            for item in dialog.removed:
+                path = os.path.normcase(item.path)
+                folder = self._find_folder(os.path.dirname(item.path))
+                nodes.extend(c for c in (folder.children if folder else []) if os.path.normcase(c.path) == path)
+        if nodes:
+            self._apply_deleted_nodes(nodes)
+        if dialog.removed:
+            size = human_size(sum(i.size for i in dialog.removed))
+            self.status_label.setText(f"Moved {len(dialog.removed):,} item(s) to the Recycle Bin • {size} • empty it to free the space")
+        dialog.deleteLater()
 
     def show_files(self, folder: Optional[EntryNode] = None):
         folder = folder or self.current
@@ -2810,6 +3525,8 @@ class MainWindow(QMainWindow):
             "• Use the Filter menu to isolate file types or duplicate candidates.\n"
             "• Duplicate scan can use a fast metadata signature or content hashing.\n"
             "• Files (Ctrl+F) finds the largest, oldest or matching files, shows file types and exports CSV.\n"
+            "• Changes shows what grew or shrank since an earlier scan of the same place.\n"
+            "• Cleanup suggests space that is usually safe to clear and always asks first.\n"
             "• Right-click a sector or list row for more actions.\n"
             "• F5 rescans, Backspace goes up, Alt+Left and Alt+Right go back and forward, Delete recycles.\n"
             "• Open, inspect Properties, or move selected items to the Recycle Bin.\n\n"

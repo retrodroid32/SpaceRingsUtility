@@ -6,7 +6,25 @@ A Windows disk-space analyzer: see what is filling a drive in an interactive rin
 
 ![Largest files list for a sample drive](docs/files.png)
 
+![What changed since an earlier scan](docs/changes.png)
+
+![Cleanup suggestions](docs/cleanup.png)
+
 *Screenshots show sample data.*
+
+## New in 1.2.0
+
+**Changes: what grew since last time**
+- After each scan, Space Rings remembers the sizes of larger folders and files. **Changes** compares the current scan with any of the last 20 scans of the same place and lists what grew or shrank.
+- It names the folder or file responsible instead of repeating every folder above it. Double-click a row to go there.
+- Only scans with the same exclusions are compared. Folders under 1 MB, files under 10 MB and changes under 2 MB are not tracked.
+- History stays on your PC, in your local app data folder. Turn it off in Settings, or use **Clear History** to remove it.
+
+**Cleanup: space that is usually safe to clear**
+- Suggests temporary files and crash dumps untouched for over 7 days, browser caches (Chrome, Edge, Brave, Vivaldi and Firefox), and setup files over 30 days old in Downloads. Old setup files are never ticked for you.
+- Nothing happens until you confirm. Items move to the Recycle Bin, and each is checked again first, so anything used recently is kept. Browsers must be closed.
+- Shows the size of Windows Update leftovers and the Recycle Bin, with buttons to open the Windows tools that clear them.
+- Space is only freed once you empty the Recycle Bin.
 
 ## New in 1.1.0
 
@@ -127,7 +145,7 @@ This release is a corrective pass over v1.0.2.
 
 Get `SpaceRings.exe` from the [latest release](https://github.com/retrodroid32/SpaceRingsUtility/releases/latest). No installation or Python needed.
 
-To publish a new version, update `VERSION` in `app.py` and `RELEASE_NOTES.md`, then publish a release on GitHub with a matching new tag such as `v1.1.0`. The tested EXE is attached automatically a few minutes later.
+To publish a new version, update `VERSION` in `app.py` and `RELEASE_NOTES.md`, then publish a release on GitHub with a matching new tag such as `v1.2.0`. The tested EXE is attached automatically a few minutes later.
 
 ## Run from source
 

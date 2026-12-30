@@ -11,6 +11,9 @@ from PySide6.QtCore import QSettings, QPointF, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 import app
 
+_HISTORY = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+app.history_dir = lambda: _HISTORY.name  # never touch the real scan history
+
 QT = QApplication.instance() or QApplication([])
 QT.setQuitOnLastWindowClosed(False)
 
